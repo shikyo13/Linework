@@ -317,6 +317,21 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
                 }
                 0
             }
+            WM_LBUTTONDBLCLK => {
+                // A double click on the empty part of the tab strip opens a
+                // new file, as the + button does. Tabs, their close buttons
+                // and the strip's other buttons keep their own clicks.
+                let x = l as i16 as i32;
+                let y = (l >> 16) as i16 as i32;
+                let left = frame::FRAME.with_borrow(|f| {
+                    size(host, if f.sidebar { f.sidebar_width } else { frame::RAIL })
+                });
+                let top = size(host, frame::HEAD);
+                if x >= left && y >= top && y < top + size(host, frame::TABS) && frame::hit(x, y).is_none() {
+                    push(Event::Hit(frame::Hit::Cmd("new".into()), x, y));
+                }
+                0
+            }
             WM_COMMAND if w >> 16 == EN_CHANGE as usize && matches!(w & 65535, 640..=647) => {
                 push(Event::SearchInput((w & 65535) as i32));
                 0
