@@ -23,8 +23,8 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, PoisonError,
     },
 };
 use windows_sys::Win32::{
@@ -200,6 +200,9 @@ struct Shared {
     idle: AtomicUsize,
     /// Folders not yet finished, wherever they are held.
     open: AtomicUsize,
+    /// A thread panicked. Its folders will never be finished, so the others
+    /// stop instead of waiting for them.
+    stopped: AtomicBool,
     /// With `one_file_system`: the root's volume.
     volume: Option<u32>,
     /// What goes in front of a path for globs: the root as seen from the
@@ -376,6 +379,7 @@ pub fn walk<S: Send>(
         wake: Condvar::new(),
         idle: AtomicUsize::new(0),
         open: AtomicUsize::new(1),
+        stopped: AtomicBool::new(false),
         volume: if options.one_file_system { root_id.map(|((volume, _), ..)| volume) } else { None },
         glob_prefix: base
             .as_deref()
@@ -383,16 +387,40 @@ pub fn walk<S: Send>(
             .unwrap_or_else(|| format!("{}/", absolute.to_string_lossy().replace('\\', "/").trim_end_matches('/'))),
     };
     let (shared, state, visit) = (&shared, &state, &visit);
-    let states = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..options.threads.max(1)).map(|_| scope.spawn(move || work(shared, options, state(), visit))).collect();
-        workers.into_iter().map(|worker| worker.join().expect("a walking thread stopped")).collect()
+    let joined: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..options.threads.max(1)).map(|_| scope.spawn(move || work(shared, options, state, visit))).collect();
+        workers.into_iter().map(|worker| worker.join()).collect()
     });
+    // Every thread has ended; a panic in one goes on to the caller, as it
+    // would have without threads.
+    let mut states = Vec::with_capacity(joined.len());
+    for result in joined {
+        match result {
+            Ok(state) => states.push(state),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
     Ok(states)
 }
 
-fn work<S>(shared: &Shared, options: Options, state: S, visit: &(impl Fn(&mut S, &Found) + Sync)) -> S {
+/// Stops the walk when the thread holding it unwinds from a panic.
+struct StopOnPanic<'a>(&'a Shared);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.stopped.store(true, Ordering::Release);
+            // Under the lock, so that no thread can check and then sleep in between.
+            let _spare = self.0.spare.lock().unwrap_or_else(PoisonError::into_inner);
+            self.0.wake.notify_all();
+        }
+    }
+}
+
+fn work<S>(shared: &Shared, options: Options, state: &(impl Fn() -> S + Sync), visit: &(impl Fn(&mut S, &Found) + Sync)) -> S {
+    let _stop = StopOnPanic(shared);
     account::thread_begins();
-    let state = labour(shared, options, state, visit);
+    let state = labour(shared, options, state(), visit);
     account::thread_ends();
     state
 }
@@ -401,11 +429,17 @@ fn labour<S>(shared: &Shared, options: Options, mut state: S, visit: &(impl Fn(&
     let mut own: Vec<Work> = Vec::new();
     let mut scratch = Scratch::default();
     loop {
+        if shared.stopped.load(Ordering::Acquire) {
+            return state;
+        }
         let job = match own.pop() {
             Some(job) => job,
             None => {
-                let mut spare = shared.spare.lock().unwrap();
+                let mut spare = shared.spare.lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
+                    if shared.stopped.load(Ordering::Acquire) {
+                        return state;
+                    }
                     if let Some(job) = spare.pop() {
                         break job;
                     }
@@ -415,7 +449,7 @@ fn labour<S>(shared: &Shared, options: Options, mut state: S, visit: &(impl Fn(&
                     }
                     shared.idle.fetch_add(1, Ordering::AcqRel);
                     let waited = account::begin();
-                    spare = shared.wake.wait(spare).unwrap();
+                    spare = shared.wake.wait(spare).unwrap_or_else(PoisonError::into_inner);
                     account::end(Step::Wait, waited);
                     shared.idle.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -444,7 +478,7 @@ fn labour<S>(shared: &Shared, options: Options, mut state: S, visit: &(impl Fn(&
         if waiting > 0 && own.len() > 1 {
             let give = waiting.min(own.len() - 1);
             let shared_at = account::begin();
-            let mut spare = shared.spare.lock().unwrap();
+            let mut spare = shared.spare.lock().unwrap_or_else(PoisonError::into_inner);
             spare.extend(own.drain(..give));
             drop(spare);
             for _ in 0..give {
@@ -455,7 +489,7 @@ fn labour<S>(shared: &Shared, options: Options, mut state: S, visit: &(impl Fn(&
         if shared.open.fetch_sub(1, Ordering::AcqRel) == 1 {
             // The last folder is done: wake everyone, under the lock so that
             // no thread can check and then sleep in between.
-            let _spare = shared.spare.lock().unwrap();
+            let _spare = shared.spare.lock().unwrap_or_else(PoisonError::into_inner);
             shared.wake.notify_all();
         }
     }
@@ -713,5 +747,61 @@ fn folder<S>(
         if !pending.files.is_empty() {
             more.push(Work::Files(pending));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Forty folders of five files, one of them `boom.txt` when asked.
+    fn tree(name: &str, boom: bool) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("lw-walk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for f in 0..40 {
+            let folder = root.join(format!("d{f}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for n in 0..5 {
+                std::fs::write(folder.join(format!("f{n}.txt")), b"x").unwrap();
+            }
+        }
+        if boom {
+            std::fs::write(root.join("d17").join("boom.txt"), b"x").unwrap();
+        }
+        root
+    }
+
+    /// Walks on four threads in another thread; the files it visited, or the
+    /// panic's message, or None if it had not ended after 30 seconds.
+    fn walk_within(root: PathBuf) -> Option<Result<usize, String>> {
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| {
+                let options = Options { threads: 4, ..Options::default() };
+                let states = walk(&root, options, || 0usize, |seen, found| {
+                    if found.path.ends_with("boom.txt") {
+                        panic!("planted panic in one file");
+                    }
+                    *seen += 1;
+                })
+                .unwrap();
+                states.into_iter().sum::<usize>()
+            });
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = done.send(result.map_err(|panic| panic.downcast_ref::<&str>().map(|s| s.to_string()).unwrap_or_default()));
+        });
+        ended.recv_timeout(Duration::from_secs(30)).ok()
+    }
+
+    #[test]
+    fn every_file_is_visited_once() {
+        assert_eq!(walk_within(tree("whole", false)), Some(Ok(200)));
+    }
+
+    #[test]
+    fn a_panic_in_one_thread_ends_the_walk_with_that_panic() {
+        assert_eq!(walk_within(tree("boom", true)), Some(Err("planted panic in one file".to_string())), "the walk hung or did not report the planted panic");
     }
 }
