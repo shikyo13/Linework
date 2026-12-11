@@ -108,9 +108,9 @@ Every command is in the palette, **Ctrl+Shift+P**, with its shortcut beside it, 
 
 ## Install
 
-Run **Linework-Setup-1.15.0-x64.msi**. It installs for your Windows account only, without administrator rights, and adds Linework to Start, Default Apps and Explorer's **Edit with Linework** menu. Uninstall it from **Settings → Apps → Installed apps**; your documents and preferences stay where they are.
+Download **Linework-Setup-1.15.0-x64.msi** from the [latest release](https://github.com/shikyo13/Linework/releases/latest) and run it. It installs for your Windows account only, without administrator rights, and adds Linework to Start, Default Apps and Explorer's **Edit with Linework** menu. Uninstall it from **Settings → Apps → Installed apps**; your documents and preferences stay where they are.
 
-To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md).
+The same release has a portable zip (unzip and run `Linework.exe`) and `lw` on its own as a single file. To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation
 
