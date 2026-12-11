@@ -14,7 +14,7 @@ use std::{
 };
 
 /// The commands lw has; any other first word is a pattern for `lw find`.
-const COMMANDS: &[&str] = &["find", "count", "lines", "info", "replace", "undo", "changes", "files", "defs", "uses", "outline", "show", "open", "serve", "help", "split", "cut", "sort", "look"];
+const COMMANDS: &[&str] = &["find", "count", "lines", "info", "replace", "undo", "changes", "files", "defs", "uses", "outline", "show", "wait", "open", "serve", "help", "split", "cut", "sort", "look"];
 
 /// The commands that take the options of GNU's file tools (and BSD's look), not ripgrep's.
 const FILE_TOOLS: &[&str] = &["split", "cut", "sort", "look"];
@@ -121,6 +121,13 @@ fn execute(argv: Vec<String>, out: &mut dyn Write) -> Result<i32, String> {
             "sort" => sort::run(&rest, out)?,
             _ => look::run(&rest, out)?,
         };
+        out.flush().map_err(io)?;
+        return Ok(code);
+    }
+    // lw wait reads its own options, and touches none of the settings below,
+    // so lw serve can run it on a thread of its own beside other commands.
+    if command == "wait" {
+        let code = wait::run(&rest, out, &mut io::stderr(), &AtomicBool::new(false))?;
         out.flush().map_err(io)?;
         return Ok(code);
     }
@@ -631,6 +638,7 @@ mod sort;
 mod sort_order;
 mod split;
 mod time;
+mod wait;
 
 fn main() {
     let code = match run() {

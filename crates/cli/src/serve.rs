@@ -7,7 +7,11 @@
 //! capped at 100,000 bytes unless the call asks for another budget.
 use crate::help;
 use serde_json::{json, Map, Value};
-use std::io::{self, BufRead, Write};
+use std::{
+    collections::HashMap,
+    io::{self, BufRead, Write},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+};
 
 /// The protocol versions this server speaks, newest first.
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -30,6 +34,8 @@ enum Kind {
     Number,
     /// An option given once for each text in a list.
     Texts,
+    /// An option given once for each integer in a list.
+    Numbers,
     /// A list of {pattern, lines}, each given as --near PATTERN LINES.
     Near,
     /// An option whose value is optional, given as OPTION=VALUE.
@@ -185,6 +191,23 @@ const TOOLS: &[Tool] = &[
         fixed: &[],
         fields: &[field("change", Kind::Place, "", false, "The change to undo, as replace named it; the most recent if left out"), field("list", Kind::Flag, "--list", false, "List recent changes instead")],
     },
+    Tool {
+        name: "wait",
+        fixed: &[],
+        fields: &[
+            field("change", Kind::Texts, "--change", false, "Files or folders: end when one changes (a file written, added, removed or replaced; anything in a folder, through every subfolder)"),
+            field("log", Kind::Texts, "--log", false, "Log files: their new lines are returned; with line, end when a new line matches; alone, end at the first new line"),
+            field("line", Kind::Texts, "--line", false, "Patterns: end when a new line of a log matches any of them (plain text, or a regular expression if it has special characters)"),
+            field("from_start", Kind::Flag, "--from-start", false, "Also check the lines already in each log, not only new ones"),
+            IGNORE_CASE,
+            FIXED,
+            WORD,
+            field("pid", Kind::Numbers, "--pid", false, "Process ids: end when one ends, with its exit code"),
+            field("name", Kind::Texts, "--name", false, "Program names, such as cargo or cargo.exe: end when no process of that name is left"),
+            field("timeout", Kind::Text, "--timeout", false, "Stop waiting after this long: 90 (seconds), 500ms, 90s, 5m, 1h. Set it below your own time limit for a tool call; without it, the wait lasts until a condition is met"),
+            field("budget", Kind::Number, "--budget", false, "Show at most this many bytes of the logs' new lines (the earliest are dropped), of a matching line and of a list of changes (default 100000); a message says what was left out"),
+        ],
+    },
     Tool { name: "changes", fixed: &["--json"], fields: &[field("path", Kind::Place, "", true, "A folder"), MARK, HIDDEN, NO_IGNORE, BUDGET_FIELD] },
     Tool { name: "files", fixed: &[], fields: &[field("path", Kind::Place, "", true, "A folder"), GLOB, TYPE, TYPE_NOT, HIDDEN, NO_IGNORE, FOLLOW, DEPTH, MAX_SIZE, SORT, BUDGET_FIELD] },
     Tool {
@@ -294,7 +317,9 @@ folders, prefer these tools unless one of the cases at the end below applies: th
 does and add what grep cannot, as follows.\n\n\
 Using the tools: start with find (lines matching a pattern in a file or folder) or count; read \
 a stretch of a file with lines (several runs at once with runs); see where everything in a code \
-file is with outline; print a whole function or class by name with show; find code with defs and uses. Change files with replace: it \
+file is with outline; print a whole function or class by name with show; find code with defs and uses. Instead of \
+sleeping and looking again, wait returns the moment a file changes, a log gets a matching line or a \
+process ends. Change files with replace: it \
 previews unless preview is false, records every edit, and undo reverses it. Results are JSON \
 lines ending with a summary, capped at 100,000 bytes unless budget is set; for results of any \
 size, give find or count an output file and they write plain lines there instead. Each command-line \
@@ -323,6 +348,7 @@ fn schema(tool: &Tool) -> Value {
             Kind::PlaceNumber | Kind::Number => json!({"type": "integer", "minimum": 0, "description": f.about}),
             Kind::Flag => json!({"type": "boolean", "description": f.about}),
             Kind::Places | Kind::Texts => json!({"type": "array", "items": {"type": "string"}, "description": f.about}),
+            Kind::Numbers => json!({"type": "array", "items": {"type": "integer", "minimum": 0}, "description": f.about}),
             Kind::Joined => json!({"type": "string", "description": f.about}),
             Kind::Near => json!({
                 "type": "array",
@@ -361,6 +387,8 @@ uses: comments and strings are not counted as uses.\n\n",
 and section with the lines it spans, so the next read can go straight to the right lines.\n\n",
         "show" => "Use in place of searching for names and then reading the lines around them: it \
 prints each definition of each name whole, with line numbers, in one call.\n\n",
+        "wait" => "Use in place of sleeping and checking again: returns the moment a file or folder \
+changes, a log gets a matching line, or a process ends, with what happened.\n\n",
         _ => "",
     };
     format!("{instead}{}", help::find(tool.name).map(help::page).unwrap_or_default())
@@ -418,6 +446,11 @@ fn argv(tool: &Tool, arguments: &Map<String, Value>) -> Result<Vec<String>, Stri
             Kind::Texts => {
                 for v in value.as_array().ok_or(format!("{} must be a list", f.name))? {
                     options.extend([f.option.to_owned(), text(v, f.name)?]);
+                }
+            }
+            Kind::Numbers => {
+                for v in value.as_array().ok_or(format!("{} must be a list", f.name))? {
+                    options.extend([f.option.to_owned(), number(v, f.name)?]);
                 }
             }
             Kind::Near => {
@@ -603,10 +636,45 @@ fn answer(id: &Value, result: Result<Value, (i64, String)>) -> Value {
     }
 }
 
+/// Runs the wait tool, which `run` gives a thread of its own.
+fn call_wait(arguments: &Map<String, Value>, cancel: &AtomicBool) -> (String, bool) {
+    let Some(tool) = TOOLS.iter().find(|t| t.name == "wait") else {
+        return ("there is no tool wait".into(), true);
+    };
+    let words = match argv(tool, arguments) {
+        Ok(words) => words,
+        Err(e) => return (e, true),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    match crate::wait::run(&words[1..], &mut out, &mut err, cancel) {
+        Ok(_) => {
+            let mut text = String::from_utf8_lossy(&out).into_owned();
+            if !err.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&String::from_utf8_lossy(&err));
+            (text, false)
+        }
+        Err(e) => (e, true),
+    }
+}
+
+fn send(stdout: &Mutex<io::Stdout>, value: &Value) -> io::Result<()> {
+    let mut stdout = stdout.lock().unwrap_or_else(|e| e.into_inner());
+    writeln!(stdout, "{value}")?;
+    stdout.flush()
+}
+
 /// Serves until standard input closes.
+///
+/// Calls are answered one at a time, in order, except wait: it runs on a
+/// thread of its own, so a long wait does not hold up the agent's other
+/// calls, and the client's cancel request (notifications/cancelled) ends it.
 pub fn run() -> io::Result<()> {
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    // The waits in progress, by request id.
+    let waits: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -615,15 +683,38 @@ pub fn run() -> io::Result<()> {
         let message: Value = match serde_json::from_str(&line) {
             Ok(message) => message,
             Err(e) => {
-                writeln!(stdout, "{}", answer(&Value::Null, Err((-32700, format!("not JSON: {e}")))))?;
-                stdout.flush()?;
+                send(&stdout, &answer(&Value::Null, Err((-32700, format!("not JSON: {e}")))))?;
                 continue;
             }
         };
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == "notifications/cancelled" {
+            if let Some(request) = params.get("requestId") {
+                if let Some(flag) = waits.lock().unwrap_or_else(|e| e.into_inner()).get(&request.to_string()) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+            continue;
+        }
         // A message without an id is a notification and gets no answer.
         let Some(id) = message.get("id").cloned() else { continue };
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let result = match message.get("method").and_then(Value::as_str).unwrap_or("") {
+        if method == "tools/call" && params.get("name").and_then(Value::as_str) == Some("wait") {
+            let arguments = params.get("arguments").and_then(Value::as_object).cloned().unwrap_or_default();
+            let flag = Arc::new(AtomicBool::new(false));
+            waits.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), flag.clone());
+            let (stdout, waits) = (stdout.clone(), waits.clone());
+            std::thread::spawn(move || {
+                let (text, failed) = call_wait(&arguments, &flag);
+                waits.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.to_string());
+                // A cancelled request gets no answer.
+                if !flag.load(Ordering::Relaxed) {
+                    let _ = send(&stdout, &answer(&id, Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))));
+                }
+            });
+            continue;
+        }
+        let result = match method {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
                 let version = VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(VERSIONS[0]);
@@ -649,8 +740,7 @@ pub fn run() -> io::Result<()> {
             }
             other => Err((-32601, format!("no method {other}"))),
         };
-        writeln!(stdout, "{}", answer(&id, result))?;
-        stdout.flush()?;
+        send(&stdout, &answer(&id, result))?;
     }
     Ok(())
 }

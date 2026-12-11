@@ -33,6 +33,8 @@ FIRST STEPS
   lw replace --dry-run old new src preview a replacement across a folder
   lw replace old new src           do it, then: lw undo
   lw changes src                   what changed in a folder since last time
+  lw wait --line Finished --log build.log --timeout 5m
+                                   return the moment a log gets that line
   lw open src/main.rs:120          show a place in the Linework editor
   lw sort -u big.txt -o big.txt    sort a file of any size, without repeats
   lw look HASH sorted.txt          lines starting with HASH in a sorted file
@@ -50,6 +52,7 @@ COMMANDS
   replace    Replace text in a file or a folder, with a preview and undo
   undo       Undo a replace, file by file, where nothing changed since
   changes    List the files added, changed or removed in a folder since the last look
+  wait       Wait until a file changes, a log gets a matching line or a process ends
   files      List the files a search would read
   defs       Find where a name is defined in code
   uses       Find where a name is used in code, not in comments or strings
@@ -369,6 +372,80 @@ EXAMPLES
   lw changes src
   lw find --changed TODO src
   lw changes --mark review --json src
+```
+
+## wait
+
+Wait until a file changes, a log gets a matching line or a process ends
+
+```text
+lw wait [--change PATH]... [--log FILE]... [--line PATTERN]... [--pid ID]... [--name PROGRAM]... [--timeout TIME]
+```
+
+```text
+Returns the moment something happens, instead of sleeping and looking again.
+The first condition met ends the wait and is printed; give as many as needed.
+
+  --change PATH     a file or folder changes: a file written, added, removed
+                    or replaced (a save through a temporary file counts as
+                    changed); anything in a folder, through every subfolder
+  --log FILE        a log to read on from its end: a new line ends the wait,
+                    or with --line, a new line that matches
+  --line PATTERN    end when a new line of a --log matches PATTERN (plain
+                    text, or a regular expression with special characters,
+                    as in lw find); several --line end at any of them
+  --pid ID          a process ends; its exit code is printed
+  --name PROGRAM    no process of that program is left (cargo or cargo.exe)
+  --timeout TIME    stop waiting after 90 (seconds), 500ms, 90s, 5m or 1h;
+                    without it lw waits until a condition is met
+
+  --from-start      also check the lines already in each --log
+  -i, -F, -w        ignore case, plain text, whole words, for --line
+  --budget N        show at most N bytes of a log's new lines (the earliest
+                    are dropped), of the matching line and of a list of
+                    changes, with a message saying what was left out
+  --json            each line and event as JSON, then a summary
+
+What is printed:
+
+  12-text                 a new line of a log, before the match
+  13:text                 the line that matched (PATH:13:text with several logs)
+  changed  PATH           added, removed, renamed OLD -> NEW for a folder
+  process 1234 ended, exit code 0
+  no process named cargo.exe is left
+
+A log's new lines are printed as they come, and with --budget kept and printed
+at the end, so lw wait --pid ID --log build.log waits for a build and shows
+the end of its log. Beside --change, --pid or --name, a --log without --line
+is only shown; on its own it ends the wait at its first new line. A log that
+does not exist yet is waited for, and one replaced, cut short or rewritten
+(rotated) is read again from its start. A line counts once its end is
+written; line ends and line numbers are counted as lw lines counts them (a
+line feed, a carriage return, or both together). UTF-16 logs, such as
+Windows PowerShell 5.1 writes with >, are read as text. A matching line
+written just before a process ends, or a file changes, is what ends the wait.
+
+A process id that is not running, or a program with no process left, ends
+the wait at once. An agent should start the work it will wait on first, then
+call lw wait, and give --timeout below its own time limit for one command;
+when the time runs out, the call says so and can be made again.
+
+A folder's changes come from the system's change notices and process ends
+from the processes themselves, so lw wait uses no processor waiting on them.
+Logs and files are looked at every 100 ms through a handle opened for each
+look, since a file's writer can hold back its notices while it keeps the file
+open; a watched file holds nothing open between looks. Windows does not let
+the folders above a watched folder be renamed while the wait lasts (the
+watched folder itself can be renamed or removed, and that ends the wait).
+
+Exit code: 0 when a condition was met, 1 when the time ran out, 2 on an error.
+
+EXAMPLES
+  lw wait --line "Finished|error" --log build.log --timeout 10m
+  lw wait --pid 4120 --log build.log --budget 4000
+  lw wait --change src --timeout 1h
+  lw wait --name cargo
+  lw wait --from-start --line "listening on" --log server.log --timeout 60
 ```
 
 ## files
@@ -809,6 +886,9 @@ WHAT lw ADDS
                   definitions with line numbers; lw lines takes several runs
                   of several files at once (-n numbers them). Each saves an
                   agent the turns of reading a screenful at a time.
+  Waiting         lw wait returns the moment a file or folder changes, a log
+                  gets a matching line or a process ends, instead of sleeping
+                  and looking again; it waits on the system's own notices.
   Conditions      --near PATTERN N keeps a line only if PATTERN is within N
                   lines of it (--near-before, --near-after for one side);
                   --and and --not keep only files that also contain, or do not
