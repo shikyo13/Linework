@@ -29,8 +29,13 @@ FIRST STEPS
   lw -C2 -t rust unwrap src        two lines of context, Rust files only
   lw -c status=503 app.log         how many lines match
   lw lines app.log 1200 1250       lines 1200 to 1250 of a file of any size
+  lw lines -n a.rs 10-40 90-120 b.rs 1-30
+                                   several runs of several files in one call
+  lw lines --last 50 app.log       the end of a file, of any size
   lw lines --since 14:00 --until 14:05 app.log
                                    five minutes of a time-ordered log
+  lw outline src/engine.rs         every function and class with its lines
+  lw show parse_header src         the whole definition of a name, numbered
   lw defs parse_header src         where a name is defined in code
   lw uses parse_header src         where it is used (not in comments)
   lw replace --dry-run old new src preview a replacement across a folder
@@ -401,11 +406,12 @@ definitions are separated by a line of --.
 
 Several names are answered in one call, in the order given. The last word is
 always a PATH, and so is each word before it that is a file or folder that
-exists, so several files can be named. A name that nothing defines (a constant, a field) is answered
-with the lines that hold it as a whole word, up to 20 of them, so the call is
-not wasted. A name may be written with its owner (Type::name, Type.name,
-Type#name): the name is looked up, and where the file's outline shows a
-definition of it inside that owner, only that one is printed.
+exists, so several files can be named. A name that nothing defines (a
+constant, a field) is answered with the lines that hold it as a whole word, up
+to 20 of them, so the call is not wasted. A name may be written with its owner
+(Type::name, Type.name, Type#name): the name is looked up, and where the
+file's outline shows a definition of it inside that owner, only that one is
+printed.
 
 OPTIONS
   --json       one object for each definition: path, name, kind, line, end_line, text
@@ -655,6 +661,11 @@ WHAT lw ADDS
                   finds where it is used and skips comments and strings;
                   --scope names the functions, classes or sections each
                   matching line sits in, outermost first.
+  Fewer reads     lw outline FILE lists every function, class and section
+                  with the lines it spans; lw show NAME... PATH prints whole
+                  definitions with line numbers; lw lines takes several runs
+                  of several files at once (-n numbers them). Each saves an
+                  agent the turns of reading a screenful at a time.
   Conditions      --near PATTERN N keeps a line only if PATTERN is within N
                   lines of it (--near-before, --near-after for one side);
                   --and and --not keep only files that also contain, or do not
