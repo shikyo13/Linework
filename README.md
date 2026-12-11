@@ -103,6 +103,8 @@ Every command is in the palette, **Ctrl+Shift+P**, with its shortcut beside it, 
 - Offline spell checking with any Hunspell dictionary
 - Snippets with linked placeholders, and macros you can inspect and edit
 - Build commands with jump-to-diagnostic, and external tools that filter the selection
+- Sorting by a column of delimited data, on files of any size, as one undoable step; search results sorted, counted by frequency and copied as shown
+- `lw`, a command-line search and file tool that takes ripgrep's options, with GNU-compatible `split`, `cut`, `sort` and `look` for very large files, and an MCP server for AI agents ([reference](docs/lw.md))
 
 ## Install
 
