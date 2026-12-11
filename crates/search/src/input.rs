@@ -266,7 +266,7 @@ pub fn decode_bytes(bytes: &[u8], encoding: Encoding) -> std::borrow::Cow<'_, [u
 fn decode<'a>(inner: Box<dyn Read + Send + 'a>, encoding: Encoding) -> Box<dyn Read + Send + 'a> {
     match encoding {
         Encoding::Raw => inner,
-        _ => Box::new(Decoding { inner, encoding, decoder: None, started: false, input: Vec::new(), at: 0, ended: false, passthrough: false, spill: Vec::new(), spill_at: 0 }),
+        _ => Box::new(Decoding { inner, encoding, decoder: None, started: false, input: Vec::new(), at: 0, ended: false, finished: false, passthrough: false, spill: Vec::new(), spill_at: 0 }),
     }
 }
 
@@ -280,6 +280,9 @@ struct Decoding<'a> {
     input: Vec<u8>,
     at: usize,
     ended: bool,
+    /// The decoder has been given the end of the stream and has written all
+    /// it had; it must not be called again.
+    finished: bool,
     /// No decoding at all: the bytes go out as they came.
     passthrough: bool,
     /// Decoded bytes that did not fit the caller's buffer, from `spill_at`.
@@ -363,13 +366,19 @@ impl Read for Decoding<'_> {
             self.spill_at = 0;
             return Ok(fit);
         }
+        // The call that ends the stream may still write, for a character cut
+        // short by the end; the read after it must not reach the decoder.
+        if self.finished {
+            return Ok(0);
+        }
         loop {
             self.fill(1)?;
             let decoder = self.decoder.as_mut().expect("started");
             let last = self.ended;
-            let (_, read, written, _) = decoder.decode_to_utf8(&self.input[self.at..], out, last);
+            let (result, read, written, _) = decoder.decode_to_utf8(&self.input[self.at..], out, last);
             self.at += read;
-            if written > 0 || (last && self.at == self.input.len()) {
+            self.finished = last && result == encoding_rs::CoderResult::InputEmpty;
+            if written > 0 || self.finished {
                 return Ok(written);
             }
         }
@@ -595,5 +604,35 @@ mod tests {
             got.push(byte[0]);
         }
         assert_eq!(got, "café!".as_bytes());
+    }
+
+    #[test]
+    fn a_stream_cut_short_ends_once() {
+        // Half a UTF-16 unit, and half a UTF-8 character, left at the end: the
+        // stream gives what the whole-buffer decoding gives, then ends for good.
+        let utf16 = |be: bool| -> Vec<u8> {
+            "héllo\n".encode_utf16().flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() }).chain([b'x']).collect()
+        };
+        let cases = [("utf-16le", utf16(false)), ("utf-16be", utf16(true)), ("utf-8", b"abc\xE2\x82".to_vec()), ("utf-16le", Vec::new())];
+        for (label, bytes) in cases {
+            let encoding = Encoding::from_label(label).unwrap();
+            let want = decode_bytes(&bytes, encoding).into_owned();
+            for step in [1, 3, 4, 8192] {
+                let mut stream = decode(Box::new(std::io::Cursor::new(bytes.clone())), encoding);
+                let mut got = Vec::new();
+                let mut buffer = vec![0u8; step];
+                loop {
+                    let n = stream.read(&mut buffer).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buffer[..n]);
+                }
+                assert_eq!(got, want, "{label} read {step} at a time");
+                // A reader asked again after its end still has nothing.
+                assert_eq!(stream.read(&mut buffer).unwrap(), 0, "{label} read {step} at a time");
+                assert_eq!(stream.read(&mut buffer).unwrap(), 0, "{label} read {step} at a time");
+            }
+        }
     }
 }
