@@ -460,7 +460,9 @@ mod tests {
             (0, format!("{python}:2-3  function run\n2:    def run(self):\n3:        return 1\n--\n{python}:6-7  function run\n6:    def run(self):\n7:        return 2\n--\n{code}:11-13  function main\n11:fn main() {{\n12:    println!(\"{{}}\", Circle {{ r: 1.0 }}.area());\n13:}}\n"))
         );
         assert_eq!(run(&["show", "nowhere", &python, &code]), (1, format!("nowhere: not found in {python} {code}\n")));
-        assert_eq!(run(&["show", "area", dir.to_str().unwrap()]).1, format!("{code}:6-8  method area\n6:    fn area(&self) -> f64 {{\n7:        3.14 * self.r * self.r\n8:    }}\n"));
+        // In a folder the path is the folder as given, then a slash and the path within it, as lw find writes it.
+        let within = format!("{}/shapes.rs", dir.to_str().unwrap());
+        assert_eq!(run(&["show", "area", dir.to_str().unwrap()]).1, format!("{within}:6-8  method area\n6:    fn area(&self) -> f64 {{\n7:        3.14 * self.r * self.r\n8:    }}\n"));
         assert_eq!(run(&["lines", &notes, "2", "3"]), (0, "two\nthree\n".to_owned()));
         assert_eq!(run(&["lines", "-n", &notes, "1-2", "4-"]), (0, "1:one\n2:two\n--\n4:four\n5:five\n".to_owned()));
         assert_eq!(run(&["lines", "--last", "2", &notes]), (0, "four\nfive".to_owned()));

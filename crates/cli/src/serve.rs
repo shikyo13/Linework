@@ -152,7 +152,14 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "show",
         fixed: &[],
-        fields: &[field("names", Kind::Places, "", true, "The names whose definitions to print, each spelled exactly"), PATH, GLOB, TYPE, TYPE_NOT, BUDGET_FIELD],
+        fields: &[
+            field("names", Kind::Places, "", true, "The names whose definitions to print, each spelled exactly; a method may be written with its owner, as Type::name or Type.name"),
+            field("paths", Kind::Places, "", true, "Files or folders to look in; relative paths are from the folder lw serve was started in"),
+            GLOB,
+            TYPE,
+            TYPE_NOT,
+            BUDGET_FIELD,
+        ],
     },
     Tool { name: "info", fixed: &[], fields: &[field("path", Kind::Place, "", true, "A file")] },
     Tool {
