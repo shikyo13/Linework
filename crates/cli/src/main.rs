@@ -184,7 +184,7 @@ fn execute(argv: Vec<String>, out: &mut dyn Write) -> Result<i32, String> {
             code
         }
         // The span of a time-ordered log, found by bisecting its timestamps.
-        ("lines", [file]) if s.since.is_some() || s.until.is_some() => {
+        ("lines", [file]) if (s.since.is_some() || s.until.is_some()) && s.last.is_none() => {
             let doc = open(file).map_err(io)?;
             let range = time::span(&doc, s.since.as_deref(), s.until.as_deref())?;
             let mut at = range.start;
@@ -207,8 +207,18 @@ fn execute(argv: Vec<String>, out: &mut dyn Write) -> Result<i32, String> {
             }
             i32::from(range.is_empty())
         }
+        ("lines", _) if s.since.is_some() || s.until.is_some() => {
+            return Err("--since and --until take one FILE, without runs of lines or --last".into());
+        }
         ("lines", words) if !words.is_empty() => read::lines(&s, words, out)?,
         ("outline", files) if !files.is_empty() => read::outline(&s, files, out)?,
+        // Names given with -e leave every word a path, so a name is never mistaken for a file of that name.
+        ("show", words) if s.explicit_patterns && !s.patterns.is_empty() => {
+            let pick = linework_search::pick::Pick::new(&s.choices, &s.types, s.glob_fold)?;
+            let here = [".".to_owned()];
+            let targets = if words.is_empty() { &here[..] } else { words };
+            read::show(&s, &s.patterns, targets, walk_options(&s, pick.as_ref()), out)?
+        }
         ("show", words) if words.len() > 1 => {
             let pick = linework_search::pick::Pick::new(&s.choices, &s.types, s.glob_fold)?;
             let (names, targets) = read::names_and_paths(words);

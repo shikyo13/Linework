@@ -23,7 +23,16 @@ fn code(path: &str) -> Result<String, String> {
     if bytes.len() > linework_project::MAX_SYMBOL_SOURCE {
         return Err(format!("{path} is over the {} MiB that code is parsed for", linework_project::MAX_SYMBOL_SOURCE >> 20));
     }
-    String::from_utf8(bytes).map_err(|_| format!("{path}: not UTF-8 text"))
+    // UTF-16 with its byte-order mark is read as a folder search reads it.
+    let wide = |little: bool| {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|p| if little { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
+        String::from_utf16(&units).map_err(|_| format!("{path}: not valid UTF-16 text"))
+    };
+    match bytes.get(..2) {
+        Some([0xFF, 0xFE]) => wide(true),
+        Some([0xFE, 0xFF]) => wide(false),
+        _ => String::from_utf8(bytes).map_err(|_| format!("{path}: not UTF-8 text")),
+    }
 }
 
 fn line_count(text: &str) -> usize {
@@ -61,8 +70,8 @@ pub fn outline(s: &Settings, files: &[String], out: &mut dyn Write) -> Result<i3
 }
 
 /// The definitions of `name` in one file's text: (kind, first line, last line), in order. With an `owner`, only
-/// those inside a definition of that name, where the file has any such; all of them where it has none (the outline
-/// does not name every enclosing block, a Rust `impl` among them).
+/// those inside a definition of that name; `show` falls back to every definition, across all its paths, when none
+/// is (the outline does not name every enclosing block, a Rust `impl` among them).
 fn definitions_of(path: &str, text: &str, name: &str, owner: Option<&str>) -> Vec<(String, u64, u64)> {
     let places: Vec<_> = linework_project::places(Path::new(path), text, name).into_iter().filter(|place| place.definition.is_some()).collect();
     let offsets: Vec<usize> = places.iter().map(|place| place.offset).collect();
@@ -78,8 +87,7 @@ fn definitions_of(path: &str, text: &str, name: &str, owner: Option<&str>) -> Ve
             found.push((owned, place.definition.clone().unwrap_or_default(), first, last));
         }
     }
-    let narrow = found.iter().any(|known| known.0);
-    found.into_iter().filter(|known| known.0 || !narrow).map(|(_, kind, first, last)| (kind, first, last)).collect()
+    found.into_iter().filter(|known| known.0 || owner.is_none()).map(|(_, kind, first, last)| (kind, first, last)).collect()
 }
 
 /// `Type::name`, `Type.name` and `Type#name` as (the owner, the name): how code and people write a method.
@@ -106,7 +114,7 @@ fn show_file(out: &mut Vec<u8>, json: bool, shown: &str, text: &str, name: &str,
         out.extend_from_slice(format!("{shown}:{first}-{last}  {kind} {name}\n").as_bytes());
         for (number, line) in (*first..).zip(body) {
             out.extend_from_slice(format!("{number}:{line}").as_bytes());
-            if !line.ends_with('\n') {
+            if !line.ends_with(['\n', '\r']) {
                 out.push(b'\n');
             }
         }
@@ -211,6 +219,16 @@ pub fn show(s: &Settings, names: &[String], targets: &[String], walk: linework_s
         let (owner, bare) = qualified(name).map_or((None, name.as_str()), |(owner, bare)| (Some(owner), bare));
         if shown == 0 && owner.is_some() {
             shown = across(bare, owner, &mut part)?;
+            // No definition sits inside the owner anywhere (or the outline cannot see the owner, as with a Rust
+            // impl block): every definition of the name, said to be that.
+            if shown == 0 {
+                let mut every = Vec::new();
+                shown = across(bare, None, &mut every)?;
+                if shown > 0 && !s.json {
+                    part.extend_from_slice(format!("{name}: no {bare} found inside {}; every definition of {bare}:\n", owner.unwrap_or_default()).as_bytes());
+                }
+                part.extend_from_slice(&every);
+            }
         }
         answered |= shown > 0;
         if shown == 0 && !s.json {
@@ -349,13 +367,21 @@ pub fn lines(s: &Settings, words: &[String], mut out: &mut dyn Write) -> Result<
     if asked.is_empty() {
         return Err("lw lines FILE FROM [TO], or FILE with runs such as 10-40 120-160; see lw help lines".into());
     }
+    // Every word is settled and every file opened before anything is printed: a mistyped run such as 40-10 or 0
+    // is not a file to look for, and would otherwise leave the file before it printed whole ahead of the error.
+    for (word, _) in &asked {
+        let run_like = word.bytes().any(|b| b.is_ascii_digit()) && word.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+        if run_like && !Path::new(word.as_str()).exists() {
+            return Err(format!("{word} is not a run of lines: a run is FROM-TO, FROM- or one line number, counted from 1, with TO not before FROM"));
+        }
+    }
+    let docs = asked.iter().map(|(path, _)| Document::open(Path::new(path.as_str())).map_err(|e| format!("{path}: {e}"))).collect::<Result<Vec<_>, _>>()?;
     let numbered = s.line_number == Some(true);
     let several = asked.len() > 1;
     let mut budget = report::Budget::new(s.budget);
     let mut printed = false;
     let mut block = vec![0; 1 << 20];
-    for (index, (path, runs)) in asked.iter().enumerate() {
-        let doc = Document::open(Path::new(path.as_str())).map_err(|e| format!("{path}: {e}"))?;
+    for (index, ((path, runs), doc)) in asked.iter().zip(&docs).enumerate() {
         if several {
             let head = format!("{}==> {path} <==\n", if index > 0 { "\n" } else { "" });
             budget.write(&mut out, head.as_bytes()).map_err(io)?;
@@ -401,7 +427,7 @@ pub fn lines(s: &Settings, words: &[String], mut out: &mut dyn Write) -> Result<
                     let mut line = format!("{number}:").into_bytes();
                     let text = doc.read(from, (to - from) as usize).map_err(io)?;
                     line.extend_from_slice(&text);
-                    if !line.ends_with(b"\n") {
+                    if !line.ends_with(b"\n") && !line.ends_with(b"\r") {
                         line.push(b'\n');
                     }
                     if !budget.write(&mut out, &line).map_err(io)? {
@@ -447,13 +473,22 @@ mod tests {
             (0, format!("{code}:11-13  function main\n11:fn main() {{\n12:    println!(\"{{}}\", Circle {{ r: 1.0 }}.area());\n13:}}\n--\nr: no definition found; the lines that name it:\n{code}:2:    r: f64,\n{code}:7:        3.14 * self.r * self.r\n{code}:12:    println!(\"{{}}\", Circle {{ r: 1.0 }}.area());\n--\n{code}:6-8  method area\n6:    fn area(&self) -> f64 {{\n7:        3.14 * self.r * self.r\n8:    }}\n"))
         );
         // A name written with its owner, as code writes it. Rust's impl blocks are not in the outline, so the owner
-        // cannot narrow there; in Python it picks the right class's method of two.
-        assert_eq!(run(&["show", "Circle::area", &code]), run(&["show", "area", &code]));
+        // cannot narrow there and every definition is shown, said to be that; in Python it picks the right class's
+        // method of two, across files too.
+        let (code_all, every) = run(&["show", "area", &code]);
+        assert_eq!(run(&["show", "Circle::area", &code]), (code_all, format!("Circle::area: no area found inside Circle; every definition of area:\n{every}")));
         let python = dir.join("jobs.py");
         std::fs::write(&python, "class A:\n    def run(self):\n        return 1\n\nclass B:\n    def run(self):\n        return 2\n").unwrap();
         let python = python.to_str().unwrap().to_owned();
         assert_eq!(run(&["show", "B.run", &python]), (0, format!("{python}:6-7  function run\n6:    def run(self):\n7:        return 2\n")));
         assert_eq!(run(&["show", "run", &python]).1.matches("function run").count(), 2);
+        let other = dir.join("other.py");
+        std::fs::write(&other, "class C:\n    def run(self):\n        return 3\n").unwrap();
+        let other = other.to_str().unwrap().to_owned();
+        assert_eq!(run(&["show", "C.run", &python, &other]), (0, format!("{other}:2-3  function run\n2:    def run(self):\n3:        return 3\n")));
+        // Names given with -e: every other word is a path, even one that names an existing file.
+        let named = run(&["show", "-e", "run", "-e", &python, &other]);
+        assert!(named.1.contains("function run") && named.1.contains(&format!(": not found in {other}")), "{named:?}");
         // Several files after the names: each name is looked for in every one of them.
         assert_eq!(
             run(&["show", "run", "main", &python, &code]),
@@ -466,6 +501,17 @@ mod tests {
         assert_eq!(run(&["lines", &notes, "2", "3"]), (0, "two\nthree\n".to_owned()));
         assert_eq!(run(&["lines", "-n", &notes, "1-2", "4-"]), (0, "1:one\n2:two\n--\n4:four\n5:five\n".to_owned()));
         assert_eq!(run(&["lines", "--last", "2", &notes]), (0, "four\nfive".to_owned()));
+        // A mistyped run is an error before anything is printed, and a time span takes no runs.
+        let fails = |words: &[&str]| {
+            let mut out = Vec::new();
+            let result = crate::execute(words.iter().map(|w| w.to_string()).collect(), &mut out);
+            (result.is_err(), out.is_empty())
+        };
+        assert_eq!(fails(&["lines", &notes, "4-2"]), (true, true));
+        assert_eq!(fails(&["lines", &notes, "0"]), (true, true));
+        assert_eq!(fails(&["lines", &notes, "1-2", "missing.txt", "1"]), (true, true));
+        assert_eq!(fails(&["lines", "--since", "10:00", &notes, "1-2"]), (true, true));
+        assert_eq!(fails(&["lines", "--since", "10:00", "--last", "2", &notes]), (true, true));
         assert_eq!(run(&["lines", &notes, "2", &code, "11-11"]), (0, format!("==> {notes} <==\ntwo\n\n==> {code} <==\nfn main() {{\n")));
         assert_eq!(run(&["lines", &notes, "9"]).0, 1);
         // The last lines, found from the end: with a line break at the end and without, CRLF, a lone CR, more

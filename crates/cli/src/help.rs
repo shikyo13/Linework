@@ -183,6 +183,10 @@ OPTIONS
   --budget N   stop after N bytes, at a line break
   --stats      for a time span: print where it starts and ends on the error stream
 
+--since and --until take one FILE, without runs or --last. A word that looks
+like a run but is not one (40-10, 0) is an error, given before anything is
+printed.
+
 Reading several runs or files in one call matters most to a program that
 works through a model: each call costs it a turn of the model.
 
@@ -389,7 +393,7 @@ EXAMPLES
     Topic {
         name: "show",
         summary: "Print each definition of one or more names whole, with line numbers",
-        usage: "lw show [-g GLOB] [-t TYPE] [--json] NAME... PATH...",
+        usage: "lw show [-g GLOB] [-t TYPE] [--json] NAME... PATH...\n       lw show [OPTIONS] -e NAME [-e NAME...] [PATH...]",
         body: r#"Finds where each NAME is defined, as lw defs does, and prints each definition
 from its first line to its last with the line numbers, under a line that names
 the file, the lines and the kind:
@@ -406,14 +410,18 @@ definitions are separated by a line of --.
 
 Several names are answered in one call, in the order given. The last word is
 always a PATH, and so is each word before it that is a file or folder that
-exists, so several files can be named. A name that nothing defines (a
+exists, so several files can be named. To name a name that is also a file or
+folder here (target, docs), give the names with -e: then every other word is a
+PATH, and the current folder when there is none. A name that nothing defines (a
 constant, a field) is answered with the lines that hold it as a whole word, up
 to 20 of them, so the call is not wasted. A name may be written with its owner
-(Type::name, Type.name, Type#name): the name is looked up, and where the
-file's outline shows a definition of it inside that owner, only that one is
-printed.
+(Type::name, Type.name, Type#name): only definitions inside that owner are
+printed, across every PATH; where there are none (or the outline cannot see
+the owner, as with a Rust impl block), every definition of the name is
+printed under a line that says so.
 
 OPTIONS
+  -e NAME      a name to show; with -e, every other word is a PATH
   --json       one object for each definition: path, name, kind, line, end_line, text
   --budget N   stop after N bytes
 
