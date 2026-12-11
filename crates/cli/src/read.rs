@@ -29,7 +29,8 @@ fn code(path: &str) -> Result<String, String> {
         String::from_utf16(&units).map_err(|_| format!("{path}: not valid UTF-16 text"))
     };
     match bytes.get(..2) {
-        Some([0xFF, 0xFE]) => wide(true),
+        // FF FE 00 00 is UTF-32's mark, which a folder search does not read as UTF-16 either.
+        Some([0xFF, 0xFE]) if bytes.get(2..4) != Some(&[0, 0]) => wide(true),
         Some([0xFE, 0xFF]) => wide(false),
         _ => String::from_utf8(bytes).map_err(|_| format!("{path}: not UTF-8 text")),
     }
@@ -82,7 +83,14 @@ fn definitions_of(path: &str, text: &str, name: &str, owner: Option<&str>) -> Ve
             Some(scope) if scope.name == name => (scope.line, scope.end_line),
             _ => (place.line, place.line),
         };
-        let owned = owner.is_some_and(|owner| chain.iter().rev().skip(1).any(|scope| scope.name == owner));
+        // Inside a definition of the owner, or written with the owner before the name, as C++ and PHP write a
+        // method defined outside its class (double Circle::area() { ... }).
+        let owned = owner.is_some_and(|owner| {
+            let written = text[..place.offset].trim_end_matches([':', '.', '#']);
+            let joined = written.len() < place.offset;
+            chain.iter().rev().skip(1).any(|scope| scope.name == owner)
+                || (joined && written.ends_with(owner) && !written[..written.len() - owner.len()].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+        });
         if !found.iter().any(|known| known.2 == first && known.3 == last) {
             found.push((owned, place.definition.clone().unwrap_or_default(), first, last));
         }
@@ -175,7 +183,11 @@ fn mentions(name: &str, targets: &[String], walk: linework_search::walk::Options
             let gathered = sweep::tree_with(Path::new(target), walk, &query, &format).map_err(io)?;
             sweep::in_order(&gathered).iter().for_each(|(_, file)| found.extend_from_slice(file));
         } else {
-            let bytes = std::fs::read(target).map_err(|e| format!("{target}: {e}"))?;
+            // Decoded as the definitions were (UTF-16 by its mark); any other file as its bytes, as lw find reads it.
+            let bytes = match code(target) {
+                Ok(text) => text.into_bytes(),
+                Err(_) => std::fs::read(target).map_err(|e| format!("{target}: {e}"))?,
+            };
             sweep::matching_lines(&query, &bytes, true, |hit| line(target, &bytes, &hit, &mut found));
         }
     }
@@ -486,6 +498,16 @@ mod tests {
         std::fs::write(&other, "class C:\n    def run(self):\n        return 3\n").unwrap();
         let other = other.to_str().unwrap().to_owned();
         assert_eq!(run(&["show", "C.run", &python, &other]), (0, format!("{other}:2-3  function run\n2:    def run(self):\n3:        return 3\n")));
+        // C++: a method defined outside its class belongs to the owner written before it, and spans its body.
+        std::fs::create_dir_all(dir.join("cpp")).unwrap();
+        let (header, source) = (dir.join("cpp").join("shapes.h"), dir.join("cpp").join("shapes.cpp"));
+        std::fs::write(&header, "class Circle {\n  double area();\n};\nclass Square {\n  double area() { return 1; }\n};\n").unwrap();
+        std::fs::write(&source, "double Circle::area() {\n  return 3.14;\n}\n").unwrap();
+        let (header, source) = (header.to_str().unwrap().to_owned(), source.to_str().unwrap().to_owned());
+        assert_eq!(
+            run(&["show", "Circle::area", &header, &source]),
+            (0, format!("{header}:2-2  function area\n2:  double area();\n--\n{source}:1-3  method area\n1:double Circle::area() {{\n2:  return 3.14;\n3:}}\n"))
+        );
         // Names given with -e: every other word is a path, even one that names an existing file.
         let named = run(&["show", "-e", "run", "-e", &python, &other]);
         assert!(named.1.contains("function run") && named.1.contains(&format!(": not found in {other}")), "{named:?}");
@@ -497,7 +519,7 @@ mod tests {
         assert_eq!(run(&["show", "nowhere", &python, &code]), (1, format!("nowhere: not found in {python} {code}\n")));
         // In a folder the path is the folder as given, then a slash and the path within it, as lw find writes it.
         let within = format!("{}/shapes.rs", dir.to_str().unwrap());
-        assert_eq!(run(&["show", "area", dir.to_str().unwrap()]).1, format!("{within}:6-8  method area\n6:    fn area(&self) -> f64 {{\n7:        3.14 * self.r * self.r\n8:    }}\n"));
+        assert_eq!(run(&["show", "-t", "rust", "area", dir.to_str().unwrap()]).1, format!("{within}:6-8  method area\n6:    fn area(&self) -> f64 {{\n7:        3.14 * self.r * self.r\n8:    }}\n"));
         assert_eq!(run(&["lines", &notes, "2", "3"]), (0, "two\nthree\n".to_owned()));
         assert_eq!(run(&["lines", "-n", &notes, "1-2", "4-"]), (0, "1:one\n2:two\n--\n4:four\n5:five\n".to_owned()));
         assert_eq!(run(&["lines", "--last", "2", &notes]), (0, "four\nfive".to_owned()));

@@ -407,11 +407,26 @@ fn definitions(path: &Path, text: &str) -> Option<Vec<(usize, usize, Scope)>> {
             if name.is_empty() || name.len() > 256 {
                 continue;
             }
+            let node = whole_function(node);
             let scope = Scope { name: name.into(), kind: kind.into(), line: node.start_position().row as u64 + 1, end_line: node.end_position().row as u64 + 1 };
             found.push((node.start_byte(), node.end_byte(), scope));
         }
     }
     Some(found)
+}
+
+/// C and C++ tag a function by its declarator (`Circle::area()`), which spans only the head; where that declarator
+/// belongs to a function definition, the definition with its body is what the function spans. A declaration
+/// without a body keeps its declarator.
+fn whole_function(node: tree_sitter::Node<'_>) -> tree_sitter::Node<'_> {
+    let mut up = node;
+    while up.kind().ends_with("declarator") {
+        match up.parent() {
+            Some(parent) => up = parent,
+            None => return node,
+        }
+    }
+    if up.kind() == "function_definition" && up.id() != node.id() { up } else { node }
 }
 
 fn lang(path: &Path) -> Option<&'static str> {
