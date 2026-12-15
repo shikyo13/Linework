@@ -18,7 +18,7 @@ fn io(e: std::io::Error) -> String {
 }
 
 /// A file's text for the outline, or why it has none.
-fn code(path: &str) -> Result<String, String> {
+pub(crate) fn code(path: &str) -> Result<String, String> {
     // Refuse a large log before allocating it. Bound the read as well in case
     // the file grows after the length check.
     let limit = linework_project::MAX_SYMBOL_SOURCE;
@@ -96,7 +96,7 @@ pub fn outline(s: &Settings, files: &[String], mut out: &mut dyn Write) -> Resul
 
 /// Reuse the text, parse and line slices within one show request. A miss
 /// can often be answered without parsing or splitting the source at all.
-struct ShowSource<'a> {
+pub(crate) struct ShowSource<'a> {
     path: &'a str,
     text: &'a str,
     definitions: OnceCell<linework_project::FileDefinitions<'a>>,
@@ -104,7 +104,7 @@ struct ShowSource<'a> {
 }
 
 impl<'a> ShowSource<'a> {
-    fn new(path: &'a str, text: &'a str) -> Self {
+    pub(crate) fn new(path: &'a str, text: &'a str) -> Self {
         Self { path, text, definitions: OnceCell::new(), lines: OnceCell::new() }
     }
 }
@@ -210,7 +210,7 @@ const MENTIONS: usize = 20;
 /// For a name nothing in `targets` defines (a constant, a field, a name in another language): the lines that hold
 /// it as a whole word, so that the call is not wasted and the next one can ask for the right lines. Returns whether
 /// there were any.
-fn mentions(name: &str, targets: &[String], walk: linework_search::walk::Options<'_>, part: &mut Vec<u8>) -> Result<bool, String> {
+fn mentions(name: &str, targets: &[String], source: Option<&ShowSource<'_>>, walk: linework_search::walk::Options<'_>, part: &mut Vec<u8>) -> Result<bool, String> {
     use linework_search::sweep;
     let query = sweep::Query::new(name, true, false, true)?;
     let line = |path: &str, bytes: &[u8], hit: &sweep::LineHit, out: &mut Vec<u8>| {
@@ -220,7 +220,10 @@ fn mentions(name: &str, targets: &[String], walk: linework_search::walk::Options
     };
     let mut found = Vec::new();
     for target in targets {
-        if Path::new(target).is_dir() {
+        if let Some(source) = source {
+            let bytes = source.text.as_bytes();
+            sweep::matching_lines(&query, bytes, true, |hit| line(target, bytes, &hit, &mut found));
+        } else if Path::new(target).is_dir() {
             let folder = target.trim_end_matches(['/', '\\']);
             let format = |path: &str, bytes: &[u8], hits: &[sweep::LineHit], out: &mut Vec<u8>| -> u64 {
                 hits.iter().for_each(|hit| line(&format!("{folder}/{path}"), bytes, hit, out));
@@ -252,8 +255,7 @@ fn mentions(name: &str, targets: &[String], walk: linework_search::walk::Options
 }
 
 /// `lw show NAME... PATH...`: each definition of each name, whole.
-pub fn show(s: &Settings, names: &[String], targets: &[String], walk: linework_search::walk::Options<'_>, mut out: &mut dyn Write) -> Result<i32, String> {
-    let mut budget = report::Budget::new(s.budget);
+pub fn show(s: &Settings, names: &[String], targets: &[String], walk: linework_search::walk::Options<'_>, out: &mut dyn Write) -> Result<i32, String> {
     // Keep at most one explicit file alive. Folder workers and multi-file
     // requests still release each file as they go.
     let text;
@@ -264,16 +266,40 @@ pub fn show(s: &Settings, names: &[String], targets: &[String], walk: linework_s
         }
         _ => None,
     };
+    let (status, notice) = render(s.json, s.budget, names, targets, walk, single.as_ref(), out)?;
+    if let Some(message) = notice { crate::note(message); }
+    Ok(status)
+}
+
+impl ShowSource<'_> {
+    /// The MCP text of one independent request on this immutable snapshot.
+    pub(crate) fn request(&self, names: &[String], limit: usize) -> Result<String, String> {
+        let mut bytes = Vec::new();
+        let targets = [self.path.to_owned()];
+        let (status, notice) = render(false, Some(limit), names, &targets, Default::default(), Some(self), &mut bytes)?;
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if text.is_empty() && status == 1 { text.push_str("Nothing matched."); }
+        if let Some(message) = notice {
+            if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
+            text.push_str(&message);
+            text.push('\n');
+        }
+        Ok(text)
+    }
+}
+
+fn render(json: bool, limit: Option<usize>, names: &[String], targets: &[String], walk: linework_search::walk::Options<'_>, single: Option<&ShowSource<'_>>, mut out: &mut dyn Write) -> Result<(i32, Option<String>), String> {
+    let mut budget = report::Budget::new(limit);
     // One name's definitions in every target, in the order the targets were given.
     let across = |name: &str, owner: Option<&str>, part: &mut Vec<u8>| -> Result<u64, String> {
-        if let Some(source) = &single {
-            return Ok(show_file(part, s.json, source, name, owner));
+        if let Some(source) = single {
+            return Ok(show_file(part, json, source, name, owner));
         }
         let mut shown = 0;
         for target in targets {
             let mut one = Vec::new();
-            let count = show_name(s.json, name, owner, target, walk, &mut one)?;
-            if count > 0 && shown > 0 && !s.json {
+            let count = show_name(json, name, owner, target, walk, &mut one)?;
+            if count > 0 && shown > 0 && !json {
                 part.extend_from_slice(b"--\n");
             }
             part.extend_from_slice(&one);
@@ -295,20 +321,20 @@ pub fn show(s: &Settings, names: &[String], targets: &[String], walk: linework_s
             if shown == 0 {
                 let mut every = Vec::new();
                 shown = across(bare, None, &mut every)?;
-                if shown > 0 && !s.json {
+                if shown > 0 && !json {
                     part.extend_from_slice(format!("{name}: no {bare} found inside {}; every definition of {bare}:\n", owner.unwrap_or_default()).as_bytes());
                 }
                 part.extend_from_slice(&every);
             }
         }
         answered |= shown > 0;
-        if shown == 0 && !s.json {
-            answered |= mentions(bare, targets, walk, &mut part)?;
+        if shown == 0 && !json {
+            answered |= mentions(bare, targets, single, walk, &mut part)?;
         }
         if part.is_empty() {
             continue;
         }
-        if printed && !s.json {
+        if printed && !json {
             budget.write(&mut out, b"--\n").map_err(io)?;
         }
         printed = true;
@@ -316,10 +342,8 @@ pub fn show(s: &Settings, names: &[String], targets: &[String], walk: linework_s
             break;
         }
     }
-    if budget.cut {
-        crate::note(format!("lw: output cut at {} bytes (--budget)", budget.written));
-    }
-    Ok(i32::from(!answered))
+    let notice = budget.cut.then(|| format!("lw: output cut at {} bytes (--budget)", budget.written));
+    Ok((i32::from(!answered), notice))
 }
 
 /// The words after `lw show` as names and paths. The last word is a path; so is each word before it that is a

@@ -340,7 +340,10 @@ they may be large.\n\n";
 /// comparison with grep and ripgrep from `lw help compared`.
 fn instructions() -> String {
     let compared = help::find("compared").map(|t| t.body).unwrap_or_default();
-    format!("{INSTRUCTIONS}{compared}")
+    let extra = "Use batch for independent definition reads, context for a Git diff or FILE:LINE, \
+diagnose to extract failures from an existing log, and edit to preview guarded multi-file changes. \
+Use the id returned by edit to apply or undo a plan.\n\n";
+    format!("{INSTRUCTIONS}{extra}{compared}")
 }
 
 fn schema(tool: &Tool) -> Value {
@@ -474,6 +477,12 @@ fn argv(tool: &Tool, arguments: &Map<String, Value>) -> Result<Vec<String>, Stri
 
 /// Runs one tool call: its output, and whether it failed.
 fn call(name: &str, arguments: &Map<String, Value>) -> (String, bool) {
+    if matches!(name, "edit" | "diagnose" | "context" | "batch") {
+        return match crate::agent::call(name, Value::Object(arguments.clone())) {
+            Ok(v) => (v.to_string(), false),
+            Err(message) => (message, true),
+        };
+    }
     let Some(tool) = TOOLS.iter().find(|t| t.name == name) else {
         return (format!("there is no tool {name}"), true);
     };
@@ -679,8 +688,11 @@ pub fn run() -> io::Result<()> {
     let stdout = Arc::new(Mutex::new(io::stdout()));
     // The waits in progress, by request id.
     let waits: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let mut input = io::BufReader::with_capacity(64 * 1024, stdin.lock());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 { break; }
         if line.trim().is_empty() {
             continue;
         }
@@ -691,6 +703,14 @@ pub fn run() -> io::Result<()> {
                 continue;
             }
         };
+        if let Some(group) = crate::batch::queued(&mut input, &message) {
+            for (id, result) in group {
+                let failed = result.is_err();
+                let text = result.unwrap_or_else(|e| e);
+                send(&stdout, &answer(&id, Ok(json!({"content": [{"type":"text","text":text}], "isError":failed}))))?;
+            }
+            continue;
+        }
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         if method == "notifications/cancelled" {
@@ -734,7 +754,7 @@ pub fn run() -> io::Result<()> {
                 "name": t.name,
                 "description": description(t),
                 "inputSchema": schema(t),
-            })).collect::<Vec<_>>()})),
+            })).chain(crate::agent::schemas()).collect::<Vec<_>>()})),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let empty = Map::new();

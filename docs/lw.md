@@ -63,6 +63,10 @@ COMMANDS
   cut        Print chosen fields, bytes or characters of each line, as GNU cut does
   sort       Sort lines of any size, remove repeats or merge sorted files, as GNU sort does
   look       Print the lines of a sorted file that begin with a string, in a few small reads
+  diagnose   Run a command once or extract failures from an existing log
+  batch      Group definition requests by file while preserving reply order
+  context    Find the definitions, possible callers and tests around a diff or failing line
+  edit       Preview, apply, undo or recover different edits across several files
   serve      Answer AI agents as a Model Context Protocol tool server
 
 TOPICS
@@ -821,6 +825,113 @@ EXAMPLES
   lw look --keys my_hashes.txt pwnedpasswords.txt
 ```
 
+## diagnose
+
+Run a command once or extract failures from an existing log
+
+```text
+lw diagnose [--cwd DIR] [--budget N] -- PROGRAM [ARG...]
+       lw diagnose --log FILE [--exit-code N] [--budget N]
+```
+
+```text
+Run a program directly, without a shell or interactive input. Standard
+output and error go to one local file in the profile's diagnostics folder.
+The JSON reply includes its path, the exit code, distinct diagnostics,
+locations and rerun targets when available. The CLI exits with the program's
+status. A program that cannot start produces an error and exits with 2.
+
+Recognizes Cargo compiler JSON, Rust panics, .NET build errors and pytest
+failures. Captured runs can include short source excerpts from the working
+folder. Replay reads only the log. The MCP tool supports replay only.
+
+The default report budget is 16384 bytes. The raw log stays on disk and can
+contain sensitive output. Check incomplete for unrecognized failures or
+clipping. Each log line is inspected up to 64 KiB. The report is a summary,
+so use the raw log to investigate omissions.
+
+  lw diagnose -- cargo test --locked
+  lw diagnose --cwd app -- dotnet build
+  lw diagnose -- python -m pytest -q
+  lw diagnose --log build.log --exit-code 1
+```
+
+## batch
+
+Group definition requests by file while preserving reply order
+
+```text
+lw batch REQUEST.json|-
+```
+
+```text
+Read one JSON object from a file or standard input. Each request has one
+file and one or more names. The file and parse are shared within this batch.
+Separate files can run in parallel. Results have zero-based indices and
+contain text or a per-request error. Check incomplete for errors or cuts.
+
+  {"requests":[{"path":"a.rs","names":["first"]},{"path":"a.rs","names":["second"]}]}
+
+Give up to 64 requests. Set budget on the object to change the 100000-byte
+reply limit. Each request may also specify a smaller budget. The MCP server
+also groups consecutive simple show calls already buffered on the same
+connection. It adds no delay to wait for another call and stops grouping
+at any other message, including a write.
+```
+
+## context
+
+Find the definitions, possible callers and tests around a diff or failing line
+
+```text
+lw context [--root DIR] [--at FILE:LINE | --base REV] [--budget N]
+```
+
+```text
+Compare tracked working files, including staged changes, with a Git
+commit (default HEAD). Or use --at to focus on one line under the selected
+root, even outside Git. The JSON reply gives changes, enclosing declarations,
+possible callers, tests and other references. A blake3 value identifies a
+source snapshot for edit. The default budget is 32768 bytes.
+
+Uses syntax and spelling. A same-named function may be unrelated. Ignored
+files, generated folders, dynamic dispatch, files over 4 MiB and languages
+without identifier parsing may have no references. Deleted files appear in
+notes. Check incomplete, notes and truncated before relying on coverage.
+
+  lw context --base HEAD~1
+  lw context --root app --at src/main.rs:42
+```
+
+## edit
+
+Preview, apply, undo or recover different edits across several files
+
+```text
+lw edit PLAN.json|-
+       lw edit --apply ID | --undo ID | --recover ID | --list
+```
+
+```text
+A JSON plan previews literal replacements. Each old text must match
+exactly once in the original UTF-8 file or on the optional one-based line.
+Supply blake3 from context to require that revision before preview.
+
+  {"changes":[{"path":"a.rs","old":"first()","new":"next()","line":8},{"path":"b.rs","old":"first();","new":"next();"}]}
+
+Check the preview and pass its id to --apply. The MCP fields are changes,
+apply, undo, recover and list. Choose one per request. Plans stay in the
+profile's transactions folder and include both old and new text. Up to 256
+edits, 4 MiB per file, 64 MiB across source and edit text. Use regular,
+writable files. Overlaps, ambiguous matches and linked files are refused.
+
+All targets are checked before saving. Each file is saved separately through
+Linework. Other processes can observe a partial change. A failed save starts
+rollback. After an interrupted apply or undo, use --list and --recover ID.
+Changed files are left alone and reported. Use --undo ID for a completed
+plan. Restoring the exact bytes is required before retrying a conflict.
+```
+
 ## serve
 
 Answer AI agents as a Model Context Protocol tool server
@@ -841,12 +952,10 @@ To add it to Codex, in ~/.codex/config.toml:
   command = "lw"
   args = ["serve"]
 
-Tool results are capped at 100,000 bytes unless a call asks for another
-budget, so a broad search cannot flood an agent's context; the summary says
-when output was cut. find and count take an output file instead: the lines
-go there as the command line prints them (plain, not JSON, no budget), with
-line_numbers (-n) and no_filename (-I) to shape them, and the reply says only
-how many lines and bytes were written.
+Results default to at most 100,000 bytes. Some tools use smaller budgets.
+See each command's help for the format and any limits. Give find or count
+an output file to write plain lines without a budget. Use line_numbers (-n)
+and no_filename (-I) to shape them. The reply gives line and byte counts.
 
 split, cut, sort and look are tools too, with their options as named fields
 (sort's -k is keys, -u is unique, -o is output). Through the server they read

@@ -14,7 +14,7 @@ use std::{
 };
 
 /// The commands lw has; any other first word is a pattern for `lw find`.
-const COMMANDS: &[&str] = &["find", "count", "lines", "info", "replace", "undo", "changes", "files", "defs", "uses", "outline", "show", "wait", "open", "serve", "help", "split", "cut", "sort", "look"];
+const COMMANDS: &[&str] = &["edit", "context", "batch", "diagnose", "find", "count", "lines", "info", "replace", "undo", "changes", "files", "defs", "uses", "outline", "show", "wait", "open", "serve", "help", "split", "cut", "sort", "look"];
 
 /// The commands that take the options of GNU's file tools (and BSD's look), not ripgrep's.
 const FILE_TOOLS: &[&str] = &["split", "cut", "sort", "look"];
@@ -114,6 +114,9 @@ fn execute(argv: Vec<String>, out: &mut dyn Write) -> Result<i32, String> {
         return Ok(0);
     }
     let (command, rest): (&str, Vec<String>) = if COMMANDS.contains(&first) { (first, argv[1..].to_vec()) } else { ("find", argv.clone()) };
+    if matches!(command, "edit" | "diagnose" | "context" | "batch") {
+        return agent::run(command, &rest, out);
+    }
     if FILE_TOOLS.contains(&command) {
         let code = match command {
             "split" => split::run(&rest, out)?,
@@ -620,6 +623,11 @@ fn code_places(s: &Settings, definitions: bool, name: &str, target: &str, began:
 }
 
 mod account;
+mod agent;
+mod editfile;
+mod context;
+mod batch;
+mod diagnose;
 mod chunks;
 mod cut;
 mod generate;
