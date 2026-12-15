@@ -154,7 +154,11 @@ const TOOLS: &[Tool] = &[
             BUDGET_FIELD,
         ],
     },
-    Tool { name: "outline", fixed: &[], fields: &[field("paths", Kind::Places, "", true, "Code files (or Markdown files, for their headings)")] },
+    Tool {
+        name: "outline",
+        fixed: &[],
+        fields: &[field("paths", Kind::Places, "", true, "Code files (or Markdown files, for their headings)"), BUDGET_FIELD],
+    },
     Tool {
         name: "show",
         fixed: &[],
@@ -414,7 +418,7 @@ fn argv(tool: &Tool, arguments: &Map<String, Value>) -> Result<Vec<String>, Stri
             // The file tools' budget, and find's and count's output file, are
             // applied by `call`, not given to the command.
             ("budget" | "output", _) if f.option.is_empty() => continue,
-            ("budget", None) if f.option == "--budget" => {
+            ("budget", None | Some(Value::Null)) if f.option == "--budget" => {
                 options.push("--budget".into());
                 options.push(BUDGET.to_string());
                 continue;

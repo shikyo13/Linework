@@ -341,7 +341,14 @@ pub fn scopes(path: &Path, text: &str, offsets: &[usize]) -> Vec<Option<Scope>> 
 /// outermost first: the class, then the method in it, then a function
 /// inside that. Empty outside every definition.
 pub fn scope_chains(path: &Path, text: &str, offsets: &[usize]) -> Vec<Vec<Scope>> {
+    if offsets.is_empty() {
+        return Vec::new();
+    }
     let Some(found) = definitions(path, text) else { return vec![Vec::new(); offsets.len()] };
+    chains(text, &found, offsets)
+}
+
+fn chains(text: &str, found: &[(usize, usize, Scope)], offsets: &[usize]) -> Vec<Vec<Scope>> {
     offsets
         .iter()
         .map(|&at| {
@@ -369,6 +376,49 @@ pub fn scope_chains(path: &Path, text: &str, offsets: &[usize]) -> Vec<Vec<Scope
 /// Every definition in `text` with its byte span; None for languages without
 /// an outline and for text over the outline's size limit.
 fn definitions(path: &Path, text: &str) -> Option<Vec<(usize, usize, Scope)>> {
+    collect_definitions(path, text, |_, _, _, _| {})
+}
+
+/// Definitions and name positions from a single parse of one source snapshot.
+/// The table borrows the source so its offsets cannot outlive that snapshot.
+pub struct FileDefinitions<'a> {
+    text: &'a str,
+    spans: Vec<(usize, usize, Scope)>,
+    names: Vec<(&'a str, usize, u64, &'static str)>,
+}
+
+impl<'a> FileDefinitions<'a> {
+    pub fn new(path: &Path, text: &'a str) -> Self {
+        let mut names = Vec::new();
+        let spans = collect_definitions(path, text, |name, offset, line, kind| {
+            names.push((name, offset, line, kind));
+        }).unwrap_or_default();
+        Self { text, spans, names }
+    }
+
+    /// As in `places`, a name tagged twice keeps its first definition.
+    /// There is no need to walk all uses of the name just to discard them.
+    pub fn named(&self, name: &str) -> Vec<(Place, Vec<Scope>)> {
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let mut places: Vec<_> = self.names.iter().filter(|t| t.0 == name).map(|&(_, offset, line, kind)| {
+            let start = self.text[..offset].rfind('\n').map_or(0, |at| at + 1);
+            let column = self.text[start..offset].chars().count() as u64 + 1;
+            Place { offset, line, column, definition: Some(kind.into()) }
+        }).collect();
+        places.sort_by_key(|p| p.offset);
+        places.dedup_by_key(|p| p.offset);
+        let offsets: Vec<_> = places.iter().map(|p| p.offset).collect();
+        places.into_iter().zip(chains(self.text, &self.spans, &offsets)).collect()
+    }
+}
+
+fn collect_definitions<'a>(
+    path: &Path,
+    text: &'a str,
+    mut record: impl FnMut(&'a str, usize, u64, &'static str),
+) -> Option<Vec<(usize, usize, Scope)>> {
     let key = lang(path)?;
     if text.len() > MAX_SYMBOL_SOURCE {
         return None;
@@ -377,15 +427,16 @@ fn definitions(path: &Path, text: &str) -> Option<Vec<(usize, usize, Scope)>> {
     let mut found: Vec<(usize, usize, Scope)> = Vec::new();
     if let Some(pattern) = outline_re(key) {
         let mut at = 0;
+        let kind = if key == "markdown" { "heading" } else { "definition" };
         let mut heads: Vec<(usize, u64, String)> = Vec::new();
         for (row, s) in text.split_inclusive('\n').enumerate() {
             if let Some(m) = pattern.captures(s.trim_end_matches(['\n', '\r'])).and_then(|c| c.iter().skip(1).flatten().next()) {
+                record(m.as_str(), at + m.start(), row as u64 + 1, kind);
                 heads.push((at, row as u64 + 1, m.as_str().into()));
             }
             at += s.len();
         }
         let lines = text.split_inclusive('\n').count().max(1) as u64;
-        let kind = if key == "markdown" { "heading" } else { "definition" };
         for (i, (start, line, name)) in heads.iter().enumerate() {
             let (end, end_line) = heads.get(i + 1).map_or((text.len() + 1, lines), |next| (next.0, next.1 - 1));
             found.push((*start, end, Scope { name: name.clone(), kind: kind.into(), line: *line, end_line }));
@@ -401,9 +452,9 @@ fn definitions(path: &Path, text: &str) -> Option<Vec<(usize, usize, Scope)>> {
             let Some((kind, node)) = m.captures.iter().find_map(|c| labels[c.index as usize].strip_prefix("definition.").map(|k| (k, c.node))) else {
                 continue;
             };
-            let Some(name) = m.captures.iter().find(|c| labels[c.index as usize] == "name").and_then(|c| text.get(c.node.byte_range())) else {
-                continue;
-            };
+            let Some(tag) = m.captures.iter().find(|c| labels[c.index as usize] == "name") else { continue };
+            let Some(name) = text.get(tag.node.byte_range()) else { continue };
+            record(name, tag.node.start_byte(), tag.node.start_position().row as u64 + 1, kind);
             if name.is_empty() || name.len() > 256 {
                 continue;
             }

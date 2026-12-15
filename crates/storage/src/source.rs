@@ -175,6 +175,22 @@ pub(crate) struct Source {
     /// Whether the background line count has been started.
     index_started: std::sync::atomic::AtomicBool,
 }
+impl super::Document {
+    /// Start indexing a read-only file opened with `open_deferred`. Stop
+    /// scheduling batches when this snapshot goes away, even if concurrent
+    /// readers still hold the source. Editable documents use `start_indexing`:
+    /// an edit can replace the root and still need the same source.
+    pub fn start_read_only_index(&self) -> io::Result<()> {
+        match (self.sole_source(), &self.root) {
+            (Some(source), Some(root)) => {
+                let view = Arc::downgrade(root);
+                source.start_index_while(move || view.strong_count() != 0)
+            }
+            _ => self.start_indexing(),
+        }
+    }
+}
+
 impl Source {
     pub fn file(file: Arc<File>, origin: u64, len: u64) -> io::Result<Arc<Self>> {
         Self::from_file(file,origin,len,None)
@@ -542,16 +558,19 @@ impl Source {
     /// document is usable while the rest is counted.
     /// Start counting lines in the background, once.
     pub(crate) fn start_index(self: &Arc<Self>) -> io::Result<()> {
+        self.start_index_while(|| true)
+    }
+    fn start_index_while(self: &Arc<Self>, active: impl Fn() -> bool + Send + Sync + 'static) -> io::Result<()> {
         if self.len <= PAGE as u64 || self.index_started.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         let weak = Arc::downgrade(self);
         thread::Builder::new()
             .name("Linework line index".into())
-            .spawn(move || Self::index(weak))?;
+            .spawn(move || Self::index(weak, active))?;
         Ok(())
     }
-    fn index(weak: Weak<Source>) {
+    fn index(weak: Weak<Source>, active: impl Fn() -> bool + Sync) {
         let Some(len) = weak.upgrade().map(|s| s.len) else {
             return;
         };
@@ -561,7 +580,7 @@ impl Source {
         let batches = len.div_ceil(BATCH as u64) as usize;
         let workers = crate::parallel::threads().min(batches / PARALLEL_BATCHES);
         if workers < 2 {
-            return Self::index_alone(weak);
+            return Self::index_alone(weak, active);
         }
         // Every step takes the source again, so closing the document ends the
         // work after the batches in hand.
@@ -574,10 +593,16 @@ impl Source {
             workers,
             || (Lane::default(), Vec::new()),
             |batch, (lane, buffer)| {
+                if !active() {
+                    return Err(gone());
+                }
                 let source = weak.upgrade().ok_or_else(gone)?;
                 source.tally(lane, lead.as_ref(), batch as u64, buffer)
             },
             |batch, pages| {
+                if !active() {
+                    return Ok(true);
+                }
                 let source = weak.upgrade().ok_or_else(gone)?;
                 let directory: Vec<u64> = pages
                     .into_iter()
@@ -601,12 +626,12 @@ impl Source {
             *source.error.lock().unwrap() = Some(e.to_string());
         }
     }
-    fn index_alone(weak: Weak<Source>) {
+    fn index_alone(weak: Weak<Source>, active: impl Fn() -> bool) {
         let mut buffer = vec![0; BATCH + 1];
         let mut pos = 0;
         let mut count_total = 0;
         while let Some(s) = weak.upgrade() {
-            if pos == s.len {
+            if !active() || pos == s.len {
                 return;
             }
             let length = (s.len - pos).min(BATCH as u64) as usize;
@@ -615,12 +640,17 @@ impl Source {
                 *s.error.lock().unwrap() = Some(e.to_string());
                 return;
             }
+            // The count only needs the bytes. Keeping the source alive here
+            // also keeps its Windows write lease alive after the last editor
+            // has closed the document.
+            drop(s);
             let mut directory = Vec::with_capacity(length.div_ceil(PAGE));
             for i in (0..length).step_by(PAGE) {
                 let end = (i + PAGE).min(length);
                 count_total += count(&buffer[i..end], buffer[..read].get(end).copied());
                 directory.push(count_total);
             }
+            let Some(s) = weak.upgrade() else { return };
             s.counts.write().unwrap().extend(directory);
             pos += length as u64;
             // Kept before it is said to be finished, as in `index`.

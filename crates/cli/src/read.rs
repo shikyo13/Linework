@@ -11,7 +11,7 @@
 use crate::report;
 use linework_search::settings::Settings;
 use linework_storage::Document;
-use std::{io::Write, path::Path};
+use std::{cell::OnceCell, io::{Read, Write}, path::Path};
 
 fn io(e: std::io::Error) -> String {
     e.to_string()
@@ -19,9 +19,19 @@ fn io(e: std::io::Error) -> String {
 
 /// A file's text for the outline, or why it has none.
 fn code(path: &str) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    if bytes.len() > linework_project::MAX_SYMBOL_SOURCE {
-        return Err(format!("{path} is over the {} MiB that code is parsed for", linework_project::MAX_SYMBOL_SOURCE >> 20));
+    // Refuse a large log before allocating it. Bound the read as well in case
+    // the file grows after the length check.
+    let limit = linework_project::MAX_SYMBOL_SOURCE;
+    let too_large = || format!("{path} is over the {} MiB that code is parsed for", limit >> 20);
+    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    if len > limit as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{path}: {e}"))?;
+    if bytes.len() > limit {
+        return Err(too_large());
     }
     // UTF-16 with its byte-order mark is read as a folder search reads it.
     let wide = |little: bool| {
@@ -41,43 +51,75 @@ fn line_count(text: &str) -> usize {
 }
 
 /// `lw outline FILE...`: every definition with the lines it spans.
-pub fn outline(s: &Settings, files: &[String], out: &mut dyn Write) -> Result<i32, String> {
+pub fn outline(s: &Settings, files: &[String], mut out: &mut dyn Write) -> Result<i32, String> {
     let mut any = false;
-    for (index, path) in files.iter().enumerate() {
+    let mut budget = report::Budget::new(s.budget);
+    let mut row = Vec::new();
+    'files: for (index, path) in files.iter().enumerate() {
         let text = code(path)?;
         let parts = linework_project::outline(Path::new(path), &text);
         any |= !parts.is_empty();
         if s.json {
             for (depth, part) in &parts {
                 let value = serde_json::json!({"path": path, "line": part.line, "end_line": part.end_line, "kind": part.kind, "name": part.name, "depth": depth});
-                writeln!(out, "{value}").map_err(io)?;
+                row.clear();
+                writeln!(row, "{value}").map_err(io)?;
+                if !budget.write(&mut out, &row).map_err(io)? {
+                    break 'files;
+                }
             }
             continue;
         }
-        if index > 0 {
-            writeln!(out).map_err(io)?;
+        row.clear();
+        writeln!(row, "{}{path}: {} lines", if index > 0 { "\n" } else { "" }, line_count(&text)).map_err(io)?;
+        if !budget.write(&mut out, &row).map_err(io)? {
+            break;
         }
-        writeln!(out, "{path}: {} lines", line_count(&text)).map_err(io)?;
         if parts.is_empty() {
             crate::note(format!("lw: {path}: no outline for this kind of file"));
         }
         let width = parts.iter().map(|(_, part)| format!("{}-{}", part.line, part.end_line).len()).max().unwrap_or(0);
         for (depth, part) in &parts {
             let span = format!("{}-{}", part.line, part.end_line);
-            writeln!(out, "{span:>width$}  {:indent$}{} {}", "", part.kind, part.name, indent = depth * 2).map_err(io)?;
+            row.clear();
+            writeln!(row, "{span:>width$}  {:indent$}{} {}", "", part.kind, part.name, indent = depth * 2).map_err(io)?;
+            if !budget.write(&mut out, &row).map_err(io)? {
+                break 'files;
+            }
         }
     }
+    if budget.cut {
+        crate::note(format!("lw: output cut at {} bytes (--budget)", budget.written));
+    }
     Ok(i32::from(!any))
+}
+
+/// Reuse the text, parse and line slices within one show request. A miss
+/// can often be answered without parsing or splitting the source at all.
+struct ShowSource<'a> {
+    path: &'a str,
+    text: &'a str,
+    definitions: OnceCell<linework_project::FileDefinitions<'a>>,
+    lines: OnceCell<Vec<&'a str>>,
+}
+
+impl<'a> ShowSource<'a> {
+    fn new(path: &'a str, text: &'a str) -> Self {
+        Self { path, text, definitions: OnceCell::new(), lines: OnceCell::new() }
+    }
 }
 
 /// The definitions of `name` in one file's text: (kind, first line, last line), in order. With an `owner`, only
 /// those inside a definition of that name; `show` falls back to every definition, across all its paths, when none
 /// is (the outline does not name every enclosing block, a Rust `impl` among them).
-fn definitions_of(path: &str, text: &str, name: &str, owner: Option<&str>) -> Vec<(String, u64, u64)> {
-    let places: Vec<_> = linework_project::places(Path::new(path), text, name).into_iter().filter(|place| place.definition.is_some()).collect();
-    let offsets: Vec<usize> = places.iter().map(|place| place.offset).collect();
+fn definitions_of(source: &ShowSource<'_>, name: &str, owner: Option<&str>) -> Vec<(String, u64, u64)> {
+    let text = source.text;
+    if !text.contains(name) {
+        return Vec::new();
+    }
+    let definitions = source.definitions.get_or_init(|| linework_project::FileDefinitions::new(Path::new(source.path), text));
     let mut found: Vec<(bool, String, u64, u64)> = Vec::new();
-    for (place, chain) in places.iter().zip(linework_project::scope_chains(Path::new(path), text, &offsets)) {
+    for (place, chain) in definitions.named(name) {
         // The definition around the name where the outline knows its extent, else the line it is on.
         let (first, last) = match chain.last() {
             Some(scope) if scope.name == name => (scope.line, scope.end_line),
@@ -92,7 +134,7 @@ fn definitions_of(path: &str, text: &str, name: &str, owner: Option<&str>) -> Ve
                 || (joined && written.ends_with(owner) && !written[..written.len() - owner.len()].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
         });
         if !found.iter().any(|known| known.2 == first && known.3 == last) {
-            found.push((owned, place.definition.clone().unwrap_or_default(), first, last));
+            found.push((owned, place.definition.unwrap_or_default(), first, last));
         }
     }
     found.into_iter().filter(|known| known.0 || owner.is_none()).map(|(_, kind, first, last)| (kind, first, last)).collect()
@@ -106,9 +148,13 @@ fn qualified(name: &str) -> Option<(&str, &str)> {
 }
 
 /// One file's definitions of `name`, written whole with their line numbers. Returns how many.
-fn show_file(out: &mut Vec<u8>, json: bool, shown: &str, text: &str, name: &str, owner: Option<&str>) -> u64 {
-    let found = definitions_of(shown, text, name, owner);
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+fn show_file(out: &mut Vec<u8>, json: bool, source: &ShowSource<'_>, name: &str, owner: Option<&str>) -> u64 {
+    let shown = source.path;
+    let found = definitions_of(source, name, owner);
+    if found.is_empty() {
+        return 0;
+    }
+    let lines = source.lines.get_or_init(|| source.text.split_inclusive('\n').collect());
     for (kind, first, last) in &found {
         let body = &lines[(*first as usize - 1).min(lines.len())..(*last as usize).min(lines.len())];
         if json {
@@ -134,7 +180,7 @@ fn show_file(out: &mut Vec<u8>, json: bool, shown: &str, text: &str, name: &str,
 fn show_name(json: bool, name: &str, owner: Option<&str>, target: &str, walk: linework_search::walk::Options<'_>, part: &mut Vec<u8>) -> Result<u64, String> {
     use linework_search::sweep;
     if !Path::new(target).is_dir() {
-        return Ok(show_file(part, json, target, &code(target)?, name, owner));
+        return Ok(show_file(part, json, &ShowSource::new(target, &code(target)?), name, owner));
     }
     // Only files holding the name as a whole word are parsed.
     let query = sweep::Query::new(name, true, false, true)?;
@@ -142,7 +188,7 @@ fn show_name(json: bool, name: &str, owner: Option<&str>, target: &str, walk: li
     let format = |path: &str, bytes: &[u8], _: &[sweep::LineHit], out: &mut Vec<u8>| -> u64 {
         let Ok(text) = std::str::from_utf8(bytes) else { return 0 };
         let mut file = Vec::new();
-        let count = show_file(&mut file, json, &format!("{folder}/{path}"), text, name, owner);
+        let count = show_file(&mut file, json, &ShowSource::new(&format!("{folder}/{path}"), text), name, owner);
         out.extend_from_slice(&file);
         count
     };
@@ -208,8 +254,21 @@ fn mentions(name: &str, targets: &[String], walk: linework_search::walk::Options
 /// `lw show NAME... PATH...`: each definition of each name, whole.
 pub fn show(s: &Settings, names: &[String], targets: &[String], walk: linework_search::walk::Options<'_>, mut out: &mut dyn Write) -> Result<i32, String> {
     let mut budget = report::Budget::new(s.budget);
+    // Keep at most one explicit file alive. Folder workers and multi-file
+    // requests still release each file as they go.
+    let text;
+    let single = match targets {
+        [path] if !Path::new(path).is_dir() => {
+            text = code(path)?;
+            Some(ShowSource::new(path, &text))
+        }
+        _ => None,
+    };
     // One name's definitions in every target, in the order the targets were given.
     let across = |name: &str, owner: Option<&str>, part: &mut Vec<u8>| -> Result<u64, String> {
+        if let Some(source) = &single {
+            return Ok(show_file(part, s.json, source, name, owner));
+        }
         let mut shown = 0;
         for target in targets {
             let mut one = Vec::new();
@@ -303,6 +362,87 @@ fn copy(doc: &Document, mut from: u64, to: u64, budget: &mut report::Budget, mut
     Ok(())
 }
 
+/// Offsets after complete CR, LF and CRLF breaks. Keep a trailing CR for the
+/// next read if it might be the first byte of a CRLF.
+fn breaks(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    memchr::memchr2_iter(b'\n', b'\r', bytes)
+        .filter(|&at| bytes[at] == b'\n' || bytes.get(at + 1) != Some(&b'\n'))
+        .map(|at| at + 1)
+}
+
+/// Try the already cached first page, then at most one buffer. A short
+/// read near the start of a large file needs neither an index nor a thread.
+/// Bound the temporary offset list even for files made entirely of newlines.
+fn early_lines(doc: &Document, last: u64, block: &mut [u8]) -> std::io::Result<Option<Vec<u64>>> {
+    const FIRST: usize = (64 << 10) - 1;
+    if last == 0 || last > FIRST as u64 || doc.indexing_complete() {
+        return Ok(None);
+    }
+    let size = doc.len().min(block.len() as u64) as usize;
+    let mut starts = vec![0];
+    let mut read = 0;
+    for end in [size.min(FIRST), size] {
+        if read == end {
+            break;
+        }
+        doc.read_into(read as u64, &mut block[read..end])?;
+        // Leave an ambiguous CR for the next read, including at the page seam.
+        let safe = end - usize::from(block[end - 1] == b'\r');
+        let need = last as usize + 1 - starts.len();
+        starts.extend(breaks(&block[read..safe]).take(need).map(|at| (read + at) as u64));
+        if starts.len() == last as usize + 1 {
+            return Ok(Some(starts));
+        }
+        read = safe;
+    }
+    Ok(None)
+}
+
+/// Read a contiguous run once. The budget applies to a complete numbered
+/// line, even when that line crosses several reads.
+fn numbered_run(
+    doc: &Document, range: std::ops::Range<u64>, mut number: u64, mut out: &mut dyn Write,
+    budget: &mut report::Budget, limit: Option<usize>, block: &mut [u8],
+) -> std::io::Result<()> {
+    let mut pos = range.start;
+    let mut line = Vec::new();
+    while pos < range.end {
+        let mut n = (range.end - pos).min(block.len() as u64) as usize;
+        doc.read_into(pos, &mut block[..n])?;
+        if pos + (n as u64) < range.end && block[n - 1] == b'\r' {
+            n -= 1;
+        }
+        pos += n as u64;
+        let mut start = 0;
+        for end in breaks(&block[..n]).chain(std::iter::once(n)) {
+            if start == end {
+                break;
+            }
+            if line.is_empty() {
+                write!(line, "{number}:")?;
+            }
+            line.extend_from_slice(&block[start..end]);
+            start = end;
+            if !line.ends_with(b"\n") && !line.ends_with(b"\r") {
+                if pos < range.end {
+                    if limit.is_some_and(|max| line.len() > max.saturating_sub(budget.written)) {
+                        budget.cut = true;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                line.push(b'\n');
+            }
+            if !budget.write(&mut out, &line)? {
+                return Ok(());
+            }
+            line.clear();
+            number += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Waits until the lines are counted as far as line `furthest`, or to the end of the text when it has fewer or none
 /// is named. A count that is already past the middle of the text is waited for to its end: a finished count of a
 /// large file is kept for the next call, and an unfinished one is lost.
@@ -387,13 +527,18 @@ pub fn lines(s: &Settings, words: &[String], mut out: &mut dyn Write) -> Result<
             return Err(format!("{word} is not a run of lines: a run is FROM-TO, FROM- or one line number, counted from 1, with TO not before FROM"));
         }
     }
-    let docs = asked.iter().map(|(path, _)| Document::open(Path::new(path.as_str())).map_err(|e| format!("{path}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+    let docs = asked.iter().map(|(path, _)| Document::open_deferred(Path::new(path.as_str())).map_err(|e| format!("{path}: {e}"))).collect::<Result<Vec<_>, _>>()?;
     let numbered = s.line_number == Some(true);
     let several = asked.len() > 1;
     let mut budget = report::Budget::new(s.budget);
     let mut printed = false;
     let mut block = vec![0; 1 << 20];
     for (index, ((path, runs), doc)) in asked.iter().zip(&docs).enumerate() {
+        // Even a budget smaller than the first header still needs the
+        // normal exit status: was there a line in any requested run?
+        if budget.cut && printed {
+            break;
+        }
         if several {
             let head = format!("{}==> {path} <==\n", if index > 0 { "\n" } else { "" });
             budget.write(&mut out, head.as_bytes()).map_err(io)?;
@@ -405,10 +550,30 @@ pub fn lines(s: &Settings, words: &[String], mut out: &mut dyn Write) -> Result<
             copy(&doc, from, doc.len(), &mut budget, &mut out, &mut block).map_err(io)?;
             continue;
         }
+        // A sequential read from the start needs no index, even with -n.
+        if s.last.is_none() && (runs.is_empty() || runs.as_slice() == [(1, None)]) {
+            printed |= !doc.is_empty();
+            if numbered {
+                numbered_run(doc, 0..doc.len(), 1, out, &mut budget, s.budget, &mut block).map_err(io)?;
+            } else {
+                copy(doc, 0, doc.len(), &mut budget, out, &mut block).map_err(io)?;
+            }
+            continue;
+        }
         // Runs that all name their last line need the lines counted only as far as the furthest of them.
         let furthest = runs.iter().map(|run| run.1).try_fold(0, |most, last| last.map(|last| most.max(last)));
-        counted_to(&doc, furthest.filter(|_| s.last.is_none() && !runs.is_empty())).map_err(io)?;
-        let total = if doc.indexing_complete() {
+        let furthest = furthest.filter(|_| s.last.is_none() && !runs.is_empty());
+        let prefix = match furthest {
+            Some(last) => early_lines(doc, last, &mut block).map_err(io)?,
+            None => None,
+        };
+        if prefix.is_none() && !doc.indexing_complete() {
+            doc.start_read_only_index().map_err(io)?;
+            counted_to(doc, furthest).map_err(io)?;
+        }
+        let total = if let Some(starts) = &prefix {
+            (starts.len() - 1) as u64
+        } else if doc.indexing_complete() {
             let total = doc.line_count();
             // A text that ends with a line break has no line after it.
             if total > 0 && doc.line_start(total - 1) == doc.len() { total - 1 } else { total }
@@ -429,26 +594,18 @@ pub fn lines(s: &Settings, words: &[String], mut out: &mut dyn Write) -> Result<
                 continue;
             }
             let last = last.map_or(total, |last| last.min(total));
-            if at > 0 {
-                budget.write(&mut out, b"--\n").map_err(io)?;
-            }
             printed = true;
+            if budget.cut || (at > 0 && !budget.write(&mut out, b"--\n").map_err(io)?) {
+                break;
+            }
+            let (from, to) = match &prefix {
+                Some(starts) => (starts[first as usize - 1], starts[last as usize]),
+                None => (doc.line_start(first - 1), if last < doc.line_count() { doc.line_start(last) } else { doc.len() }),
+            };
             if numbered {
-                for number in first..=last {
-                    let (from, to) = (doc.line_start(number - 1), if number < doc.line_count() { doc.line_start(number) } else { doc.len() });
-                    let mut line = format!("{number}:").into_bytes();
-                    let text = doc.read(from, (to - from) as usize).map_err(io)?;
-                    line.extend_from_slice(&text);
-                    if !line.ends_with(b"\n") && !line.ends_with(b"\r") {
-                        line.push(b'\n');
-                    }
-                    if !budget.write(&mut out, &line).map_err(io)? {
-                        break;
-                    }
-                }
+                numbered_run(doc, from..to, first, out, &mut budget, s.budget, &mut block).map_err(io)?;
             } else {
-                let to = if last < doc.line_count() { doc.line_start(last) } else { doc.len() };
-                copy(&doc, doc.line_start(first - 1), to, &mut budget, &mut out, &mut block).map_err(io)?;
+                copy(doc, from, to, &mut budget, out, &mut block).map_err(io)?;
             }
         }
     }
@@ -460,6 +617,30 @@ pub fn lines(s: &Settings, words: &[String], mut out: &mut dyn Write) -> Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn definition_lookup_agrees_with_separate_name_and_scope_queries() {
+        use linework_project::{places, scope_chains, FileDefinitions};
+        use std::path::Path;
+        for (path, text, name) in [
+            ("file.rs", "struct A;\nimpl A { fn go(&self) {} }\nfn go() { /* go */ }", "go"),
+            ("file.py", "class A:\n    def go(self):\n        return 'go'\n", "go"),
+            ("file.cpp", "int Thing::go() {\n return 1;\n}\n", "go"),
+            ("file.md", "## First\ntext\n## First\n", "First"),
+            ("file.ps1", "  function Do-Work { }\nDo-Work\n", "Do-Work"),
+            ("file.ts", "export function go() {}\nconst f = () => go();", "go"),
+            ("file.rs", "fn before() {} fn after() {}", "after"),
+            ("file.rs", "fn hello() { let _ = \"go\"; }", "go"),
+        ] {
+            let path = Path::new(path);
+            let defs: Vec<_> = places(path, text, name).into_iter().filter(|p| p.definition.is_some()).collect();
+            let offsets: Vec<_> = defs.iter().map(|p| p.offset).collect();
+            let expected: Vec<_> = defs.into_iter().zip(scope_chains(path, text, &offsets)).collect();
+            let table = FileDefinitions::new(path, text);
+            assert_eq!(table.named(name), expected, "{path:?} {name}");
+            assert!(table.named("definitely_missing").is_empty());
+        }
+    }
+
     /// What each of the three commands prints for a small file whose every line is known.
     #[test]
     fn outline_show_and_lines_print_what_the_file_holds() {
@@ -475,6 +656,11 @@ mod tests {
             let code = crate::execute(words.iter().map(|w| w.to_string()).collect(), &mut out).unwrap();
             (code, String::from_utf8(out).unwrap())
         };
+        let header = format!("{code}: 13 lines\n");
+        assert_eq!(run(&["outline", "--budget", &header.len().to_string(), &code]), (0, header));
+        let json = run(&["outline", "--json", &code]).1;
+        let first = json.split_inclusive('\n').next().unwrap();
+        assert_eq!(run(&["outline", "--json", "--budget", &(first.len() + 1).to_string(), &code]).1, first);
         // The struct, the method in the impl block (which the outline does not name) and the function.
         assert_eq!(run(&["outline", &code]), (0, format!("{code}: 13 lines\n  1-3  class Circle\n  6-8  method area\n11-13  function main\n")));
         assert_eq!(run(&["show", "area", &code]), (0, format!("{code}:6-8  method area\n6:    fn area(&self) -> f64 {{\n7:        3.14 * self.r * self.r\n8:    }}\n")));
@@ -536,6 +722,8 @@ mod tests {
         assert_eq!(fails(&["lines", "--since", "10:00", "--last", "2", &notes]), (true, true));
         assert_eq!(run(&["lines", &notes, "2", &code, "11-11"]), (0, format!("==> {notes} <==\ntwo\n\n==> {code} <==\nfn main() {{\n")));
         assert_eq!(run(&["lines", &notes, "9"]).0, 1);
+        assert_eq!(run(&["lines", "--budget", "0", &notes, "99-99", &code, "1-2"]), (0, String::new()));
+        assert_eq!(run(&["lines", "--budget", "0", &notes, "99-99", &code, "99-99"]), (1, String::new()));
         // The last lines, found from the end: with a line break at the end and without, CRLF, a lone CR, more
         // lines asked for than there are, and a file longer than one block read.
         let ends = dir.join("ends.txt");
@@ -553,6 +741,32 @@ mod tests {
         let tail: String = (29_001..=30_000).map(|n| format!("line {n}\r\n")).collect();
         assert_eq!(last(long.as_bytes(), "1000"), (0, tail));
         assert_eq!(run(&["lines", "-n", "--last", "2", ends.to_str().unwrap()]), (0, "29999:line 29999\r\n30000:line 30000\r\n".to_owned()));
+        // Keep CRLF together even when the CR is the last byte of a read.
+        let boundary = "x".repeat((1 << 20) - 1);
+        std::fs::write(&ends, format!("{boundary}\r\nb\rc\n\nend")).unwrap();
+        assert_eq!(run(&["lines", "-n", ends.to_str().unwrap()]), (0, format!("1:{boundary}\r\n2:b\r3:c\n4:\n5:end\n")));
+        assert_eq!(run(&["lines", "-n", "--budget", "4", ends.to_str().unwrap(), "2-5"]), (0, "2:b\r".into()));
+        assert_eq!(run(&["lines", "-n", "--budget", "128", ends.to_str().unwrap()]), (0, String::new()));
+        // Grow past the in-memory threshold. A short bounded read should
+        // leave indexing deferred. The last CR in the prefix is ambiguous.
+        let mut file = std::fs::File::create(&ends).unwrap();
+        use std::io::Write;
+        file.write_all(b"a\r\nb\rc\n").unwrap();
+        file.write_all(&vec![b'x'; 65535 - 8]).unwrap();
+        file.write_all(b"\r\nlast\n").unwrap();
+        file.set_len(25 << 20).unwrap();
+        drop(file);
+        assert!(super::code(ends.to_str().unwrap()).unwrap_err().contains("over the 4 MiB"));
+        let doc = super::Document::open_deferred(&ends).unwrap();
+        let mut page = vec![0; 65535];
+        assert_eq!(super::early_lines(&doc, 3, &mut page).unwrap(), Some(vec![0, 3, 5, 7]));
+        assert!(super::early_lines(&doc, 4, &mut page).unwrap().is_none());
+        page.resize(1 << 20, 0);
+        assert_eq!(super::early_lines(&doc, 5, &mut page).unwrap(), Some(vec![0, 3, 5, 7, 65536, 65541]));
+        assert_eq!(doc.indexed_bytes(), 0);
+        drop(doc);
+        assert_eq!(run(&["lines", "-n", ends.to_str().unwrap(), "2-3", "1-1"]), (0, "2:b\r3:c\n--\n1:a\r\n".into()));
+        assert_eq!(run(&["lines", ends.to_str().unwrap(), "5-5"]), (0, "last\n".into()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -526,7 +526,7 @@ EXAMPLES
 List the functions, classes and sections of code files with the lines they span
 
 ```text
-lw outline [--json] FILE...
+lw outline [--json] [--budget N] FILE...
 ```
 
 ```text
@@ -548,7 +548,8 @@ Code is recognised by the file's name, in the languages lw defs knows. A file
 of a kind that has no outline prints only its line count, with a note.
 
 OPTIONS
-  --json   one object for each definition: path, line, end_line, kind, name, depth
+  --json       one object for each definition: path, line, end_line, kind, name, depth
+  --budget N   stop after N bytes, keeping complete rows (default 100000 in lw serve)
 
 EXAMPLES
   lw outline src/engine.js
