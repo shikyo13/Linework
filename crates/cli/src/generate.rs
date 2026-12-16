@@ -20,6 +20,7 @@ pub fn generate(kind: &str) -> String {
 
 const COMMANDS: &[(&str, &str)] = &[
     ("find", "lines that match a pattern (the default command)"),
+    ("search", "alias for find"),
     ("count", "matching lines, or matches, per file"),
     ("lines", "lines by number, or a time span of a log"),
     ("info", "size, lines, encoding and line ends of a file"),

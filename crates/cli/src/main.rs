@@ -231,7 +231,23 @@ fn execute(argv: Vec<String>, mut out: &mut dyn Write) -> Result<i32, String> {
         out.flush().map_err(io)?;
         return Ok(0);
     }
-    let (command, rest): (&str, Vec<String>) = if COMMANDS.contains(&first) { (first, argv[1..].to_vec()) } else { ("find", argv.clone()) };
+    let (command, rest) = if first == "search" {
+        let mut args = argv[1..].to_vec();
+        // Some agents supply a directory first. Never reorder flags, literal
+        // arguments following --, or an existing second path.
+        if let [dir, pattern] = args.as_slice() {
+            if !dir.starts_with('-') && !pattern.starts_with('-')
+                && Path::new(dir).is_dir() && !Path::new(pattern).exists()
+            {
+                args.swap(0, 1);
+            }
+        }
+        ("find", args)
+    } else if COMMANDS.contains(&first) {
+        (first, argv[1..].to_vec())
+    } else {
+        ("find", argv.clone())
+    };
     if FILE_TOOLS.contains(&command) {
         let code = match command {
             "split" => split::run(&rest, out)?,
