@@ -41,7 +41,7 @@ FIRST STEPS
   lw cut -d: -f1 pot.txt           the first field of each line
   lw split -l 1000000 -d big.txt part_   pieces of a million lines
 
-lw PATTERN [PATH...] is lw find PATTERN [PATH...]. With no PATH, lw searches
+lw PATTERN [PATH...], lw find and lw search all match lines. With no PATH, lw searches
 what is piped to it, or else the current folder.
 
 COMMANDS
@@ -101,6 +101,11 @@ lw [find] [OPTIONS] PATTERN [PATH...]
 ```
 
 ```text
+lw search PATTERN [PATH...] is an alias for lw find. With two plain arguments,
+lw search DIR PATTERN also works if DIR is a folder and PATTERN is not an
+existing path. Use lw find for strict pattern-first order. To search for the
+word search itself, use lw -e search PATH.
+
 Prints every line that matches PATTERN, in each PATH: a file, a folder
 (searched through, by the rules in lw help folders), or - for what is piped
 in. With no PATH, lw searches what is piped in, or else the current folder.

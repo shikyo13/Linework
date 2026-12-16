@@ -54,6 +54,33 @@ fn body(v: &Value) -> &str {
     v["result"]["content"][0]["text"].as_str().unwrap()
 }
 #[test]
+fn search_alias_uses_find_even_for_command_names_and_literal_search() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/example.txt"), "needle\nsearch\ncount\n").unwrap();
+    let invoke = |args: &[&str]| lw(root).args(args).output().unwrap();
+    for (args, reference) in [
+        (&["search", "needle", "src"][..], &["find", "needle", "src"][..]),
+        (&["search", "src", "needle"], &["find", "needle", "src"]),
+        (&["search", "src", "needle|count"], &["find", "needle|count", "src"]),
+        (&["search", "src", "src/example.txt"], &["find", "src", "src/example.txt"]),
+        (&["search", "-ni", "NEEDLE", "src"], &["find", "-ni", "NEEDLE", "src"]),
+        (&["search", "count", "src"], &["find", "count", "src"]),
+        (&["search", "search", "src"], &["-e", "search", "src"]),
+        (&["search", "absent", "src"], &["find", "absent", "src"]),
+        (&["search", "--help"], &["help", "find"]),
+        (&["help", "search"], &["help", "find"]),
+    ] {
+        let expected = invoke(reference);
+        let got = invoke(args);
+        assert_eq!(got.status.code(), expected.status.code(), "{args:?}");
+        assert_eq!(got.stdout, expected.stdout, "{args:?}");
+        assert_eq!(got.stderr, expected.stderr, "{args:?}");
+    }
+}
+
+#[test]
 fn diagnostics_keep_failing_command_status_and_replay_the_log() {
     let dir = tempdir().unwrap();
     let root = dir.path();
