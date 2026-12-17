@@ -1,7 +1,10 @@
+#[cfg(windows)]
 use crate::search::{path_key, OpenBuffer};
+#[cfg(windows)]
 use crate::text::open_text;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -97,9 +100,11 @@ impl Index {
 pub const MAX_SYMBOL_SOURCE: usize = 4 * 1024 * 1024;
 const MAX_USES: usize = 1_000_000;
 
+#[cfg(windows)]
 pub fn index(root: &Path, cancel: &AtomicBool) -> Index {
     index_with_buffers(root, &[], cancel)
 }
+#[cfg(windows)]
 pub fn index_with_buffers(root: &Path, buffers: &[OpenBuffer], cancel: &AtomicBool) -> Index {
     let mut index = Index::default();
     let mut seen = HashSet::new();
@@ -208,6 +213,7 @@ pub fn index_file_as(path: &Path, text: &str, language: Option<&str>) -> Index {
     }
     index
 }
+#[cfg(windows)]
 pub fn references(root: &Path, name: &str, cancel: &AtomicBool) -> Vec<Symbol> {
     index(root, cancel).references(name)
 }
@@ -576,6 +582,7 @@ impl ColumnCursor {
         self.column + 1
     }
 }
+#[cfg(windows)]
 fn index_source(index: &mut Index, path: &Path, text: &str, cancel: &AtomicBool) {
     let Some(key) = lang(path) else {
         return;

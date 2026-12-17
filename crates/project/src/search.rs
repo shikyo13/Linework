@@ -459,27 +459,33 @@ fn search_disk(
             files.push(FileResult { path: place.clone(), error: Some("no such file or folder".into()), ..FileResult::default() });
             continue;
         }
-        let failure = |path: &str, why: &str| {
-            failures.lock().unwrap_or_else(|e| e.into_inner()).push(FileResult {
-                path: place.join(path),
-                error: Some(why.to_owned()),
-                ..FileResult::default()
-            });
-        };
-        let options = linework_search::walk::Options {
-            base: Some(&job.root),
-            skip_folders: SKIPPED_FOLDERS,
-            failure: Some(&failure),
-            ..job.plan.walk_options(&job.settings)
-        };
-        let separator = std::path::MAIN_SEPARATOR_STR;
-        let lists = linework_search::walk::walk(place, options, Vec::<FileResult>::new, |done, found| {
-            if let Some(file) = one(place.join(found.path.replace('/', separator))) {
-                done.push(file);
-            }
-        })
-        .map_err(|e| e.to_string())?;
-        files.extend(lists.into_iter().flatten());
+        // Single-file clients can use the native parser without a folder walker.
+        #[cfg(not(windows))]
+        return Err("folder search requires the platform walker".into());
+        #[cfg(windows)]
+        {
+            let failure = |path: &str, why: &str| {
+                failures.lock().unwrap_or_else(|e| e.into_inner()).push(FileResult {
+                    path: place.join(path),
+                    error: Some(why.to_owned()),
+                    ..FileResult::default()
+                });
+            };
+            let options = linework_search::walk::Options {
+                base: Some(&job.root),
+                skip_folders: SKIPPED_FOLDERS,
+                failure: Some(&failure),
+                ..job.plan.walk_options(&job.settings)
+            };
+            let separator = std::path::MAIN_SEPARATOR_STR;
+            let lists = linework_search::walk::walk(place, options, Vec::<FileResult>::new, |done, found| {
+                if let Some(file) = one(place.join(found.path.replace('/', separator))) {
+                    done.push(file);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            files.extend(lists.into_iter().flatten());
+        }
     }
     files.extend(failures.into_inner().unwrap_or_default());
     // Folder by folder, names compared as Windows compares them, so the list
