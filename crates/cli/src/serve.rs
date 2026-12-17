@@ -350,6 +350,7 @@ fn answer(id: &Value, result: Result<Value, (i64, String)>) -> Value {
 
 /// Serves until standard input closes.
 pub fn run() -> io::Result<()> {
+    let mut client = String::from("mcp");
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -360,6 +361,7 @@ pub fn run() -> io::Result<()> {
         let message: Value = match serde_json::from_str(&line) {
             Ok(message) => message,
             Err(e) => {
+                crate::activity::Call::new("unknown", "mcp", &client).finish(1, "invalid JSON", &Value::Null);
                 writeln!(stdout, "{}", answer(&Value::Null, Err((-32700, format!("not JSON: {e}")))))?;
                 stdout.flush()?;
                 continue;
@@ -370,6 +372,7 @@ pub fn run() -> io::Result<()> {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let result = match message.get("method").and_then(Value::as_str).unwrap_or("") {
             "initialize" => {
+                client = params["clientInfo"]["name"].as_str().unwrap_or("mcp").to_owned();
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
                 let version = VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(VERSIONS[0]);
                 Ok(json!({
@@ -389,7 +392,9 @@ pub fn run() -> io::Result<()> {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let empty = Map::new();
                 let arguments = params.get("arguments").and_then(Value::as_object).unwrap_or(&empty);
+                let span = crate::activity::Call::new(name, "mcp", &client);
                 let (text, failed) = call(name, arguments);
+                span.finish(i32::from(failed), if failed { &text } else { "" }, &Value::Null);
                 Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
             }
             other => Err((-32601, format!("no method {other}"))),
