@@ -212,6 +212,81 @@ impl Worker {
     }
 }
 
+// The reader still owns the buffered input, including queued show batches.
+// Keep a guard through each synchronous dispatch. The timer can never cut
+// across a native edit. Forwarded requests stay pinned in Worker::pending.
+pub(super) struct Connection {
+    inner: Arc<Mutex<Live>>,
+    shutdown: Option<mpsc::Sender<()>>,
+    watcher: Option<thread::JoinHandle<()>>,
+}
+
+impl Connection {
+    pub(super) fn enter(&mut self, message: &Value) -> std::sync::MutexGuard<'_, Live> {
+        let mut live = self.inner.lock().unwrap();
+        if self.shutdown.is_none() && message["method"] == "initialize" {
+            let client = message["params"]["clientInfo"]["name"]
+                .as_str().unwrap_or("mcp").to_owned();
+            let shared = self.inner.clone();
+            let (tx, rx) = mpsc::channel();
+            let label = client.to_ascii_lowercase();
+            let name = ["codex", "claude", "antigravity", "gemini", "agy"]
+                .into_iter().find(|name| label.contains(name)).unwrap_or("mcp");
+            let task = thread::Builder::new().name("lw-idle".into()).spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(Duration::from_secs(2))
+                {
+                    let Ok(mut state) = shared.try_lock() else { continue };
+                    state.draining.retain(|w| !w.pending.lock().unwrap().calls.is_empty());
+                    if state.worker.as_ref().is_some_and(|w| !w.pending.lock().unwrap().calls.is_empty()) {
+                        continue;
+                    }
+                    if state.failed.is_some_and(|(id, at)| at.elapsed() < Duration::from_secs(30)
+                        && identity(&state.path) == Some(id))
+                    {
+                        continue;
+                    }
+                    state.refresh(&client);
+                }
+            });
+            if let Ok(task) = task {
+                self.watcher = Some(task);
+                self.shutdown = Some(tx);
+                live.client = name;
+                live.report("ready");
+            }
+        }
+        live
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.shutdown.take();
+        if let Some(task) = self.watcher.take() {
+            let _ = task.join();
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if self.last.is_some() {
+            if let Some(path) = &self.receipt {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn session_path() -> Option<PathBuf> {
+    let home = env::var_os("RUNWAY_HOME").map(PathBuf::from).or_else(|| {
+        let base = env::var_os("LOCALAPPDATA").or_else(|| env::var_os("HOME"))?;
+        Some(PathBuf::from(base).join(".runway"))
+    })?;
+    home.is_absolute().then(|| home.join("sessions").join(format!("{}.json", std::process::id())))
+}
+
 pub(super) struct Live {
     path: PathBuf,
     original: Identity,
@@ -220,10 +295,14 @@ pub(super) struct Live {
     // An older generation can still own a wait, never new commands.
     draining: Vec<Worker>,
     version: String,
+    client: &'static str,
+    receipt: Option<PathBuf>,
+    last: Option<(Option<u32>, &'static str)>,
+    failed: Option<(Identity, std::time::Instant)>,
 }
 
 impl Live {
-    pub(super) fn installed() -> Option<Self> {
+    pub(super) fn installed() -> Option<Connection> {
         if env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--worker-v1")) {
             return None;
         }
@@ -231,14 +310,46 @@ impl Live {
         // project, PATH, a request argument, or a replacement symlink.
         let path = env::current_exe().ok()?.canonicalize().ok()?;
         let original = identity(&path)?;
-        Some(Self {
+        let live = Self {
             path,
             original,
             active: original,
             worker: None,
             draining: Vec::new(),
             version: super::VERSIONS[0].into(),
+            client: "",
+            receipt: session_path(),
+            last: None,
+            failed: None,
+        };
+        Some(Connection {
+            inner: Arc::new(Mutex::new(live)),
+            shutdown: None,
+            watcher: None,
         })
+    }
+
+    fn report(&mut self, state: &'static str) {
+        let Some(path) = &self.receipt else { return };
+        let worker = self.worker.as_ref().map(|w| w.process.id());
+        if self.client.is_empty() || self.last == Some((worker, state)) {
+            return;
+        }
+        let save = || -> io::Result<()> {
+            let dir = path.parent().expect("sessions directory");
+            fs::create_dir_all(dir)?;
+            if !fs::symlink_metadata(dir)?.is_dir() {
+                return Err(io::Error::other("invalid sessions directory"));
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            writeln!(tmp, "{}", json!({"protocol":1,"tool":"linework","pid":std::process::id(),
+                "client":self.client,"state":state,"worker":worker}))?;
+            tmp.persist(path)?;
+            Ok(())
+        };
+        if save().is_ok() {
+            self.last = Some((worker, state));
+        }
     }
 
     fn refresh(&mut self, client: &str) {
@@ -256,20 +367,26 @@ impl Live {
             }
         }
         let Some(id) = identity(&self.path) else {
+            self.report("unavailable");
             return;
         };
+        self.failed = None;
         if id == self.active {
+            self.report("ready");
             return;
         }
         let replacement = if id == self.original {
             None
         } else {
             if self.path.canonicalize().ok().as_ref() != Some(&self.path) {
+                self.report("rejected");
                 return;
             }
             match Worker::open(&self.path, client, &self.version) {
                 Ok(w) if identity(&self.path) == Some(id) => Some(w),
                 _ => {
+                    self.failed = Some((id, std::time::Instant::now()));
+                    self.report("rejected");
                     eprintln!(
                         "Linework update incompatible or unavailable. Keeping the current server."
                     );
@@ -283,6 +400,7 @@ impl Live {
             }
         }
         self.active = id;
+        self.report("ready");
     }
 
     pub(super) fn forwarded(

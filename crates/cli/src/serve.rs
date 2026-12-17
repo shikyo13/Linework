@@ -717,7 +717,8 @@ pub fn run() -> io::Result<()> {
                 continue;
             }
         };
-        if let Some(live) = &mut live {
+        let mut frame = live.as_mut().map(|connection| connection.enter(&message));
+        if let Some(live) = &mut frame {
             if live.forwarded(&message, &line, &client)? {
                 continue;
             }

@@ -39,6 +39,11 @@ fn hot_update_preserves_edits_and_request_ids() {
             .to_owned()
     };
     let call = |id: u64, name: &str, args: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":0,"method":"initialize",
+        "params":{"clientInfo":{"name":"claude-code"},"protocolVersion":"2025-06-18"}})).unwrap();
+    let greeting: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+    assert_eq!(greeting["id"], 0);
+    let record = root.join("history/sessions").join(format!("{}.json", server.id()));
     let info = |id| call(id, "info", json!({"path":"sample.txt"}));
     writeln!(input, "{}", info(1)).unwrap();
     let before = read(&mut replies, 1);
@@ -50,6 +55,19 @@ fn hot_update_preserves_edits_and_request_ids() {
     assert_eq!(read(&mut replies, 2), before);
     fs::remove_dir(&image).unwrap();
     fs::copy(EXE, &image).unwrap();
+    // No request, not even a ping, may be needed to adopt the new image.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    loop {
+        let seen = fs::read(&record).ok().and_then(|v| serde_json::from_slice::<Value>(&v).ok());
+        if let Some(s) = seen.filter(|s| s["worker"].is_u64() && s["state"] == "ready") {
+            assert_eq!(s["client"], "claude");
+            assert_eq!(s["tool"], "linework");
+            assert_eq!(s["pid"], server.id());
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "idle replacement never arrived");
+        std::thread::park_timeout(std::time::Duration::from_millis(40));
+    }
     writeln!(input, "{}", info(3)).unwrap();
     assert_eq!(read(&mut replies, 3), before);
     #[cfg(windows)]
@@ -108,4 +126,5 @@ fn hot_update_preserves_edits_and_request_ids() {
     drop(input);
     assert!(replies.next().is_none());
     assert!(server.wait().unwrap().success());
+    assert!(!record.exists());
 }
