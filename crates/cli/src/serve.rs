@@ -6,6 +6,8 @@
 //! command's help page. Searches answer in lw's JSON form, and every result is
 //! capped at 100,000 bytes unless the call asks for another budget.
 use crate::help;
+#[path = "live.rs"]
+mod live;
 use serde_json::{json, Map, Value};
 use std::{
     collections::HashMap,
@@ -642,6 +644,14 @@ impl Write for Capped {
     }
 }
 
+fn catalog() -> Value {
+    json!({"tools": TOOLS.iter().map(|t| json!({
+        "name": t.name,
+        "description": description(t),
+        "inputSchema": schema(t),
+    })).chain(crate::agent::schemas()).collect::<Vec<_>>()})
+}
+
 fn answer(id: &Value, result: Result<Value, (i64, String)>) -> Value {
     match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
@@ -673,7 +683,8 @@ fn call_wait(arguments: &Map<String, Value>, cancel: &AtomicBool) -> (String, bo
 }
 
 fn send(stdout: &Mutex<io::Stdout>, value: &Value) -> io::Result<()> {
-    let mut stdout = stdout.lock().unwrap_or_else(|e| e.into_inner());
+    let stdout = stdout.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stdout = stdout.lock();
     writeln!(stdout, "{value}")?;
     stdout.flush()
 }
@@ -685,6 +696,7 @@ fn send(stdout: &Mutex<io::Stdout>, value: &Value) -> io::Result<()> {
 /// calls, and the client's cancel request (notifications/cancelled) ends it.
 pub fn run() -> io::Result<()> {
     let mut client = String::from("mcp");
+    let mut live = live::Live::installed();
     let stdin = io::stdin();
     let stdout = Arc::new(Mutex::new(io::stdout()));
     // The waits in progress, by request id.
@@ -705,6 +717,11 @@ pub fn run() -> io::Result<()> {
                 continue;
             }
         };
+        if let Some(live) = &mut live {
+            if live.forwarded(&message, &line, &client)? {
+                continue;
+            }
+        }
         let queued = (message["params"]["name"] == "show")
             .then(|| crate::activity::Call::new("show", "mcp_batch", &client));
         if let Some(group) = crate::batch::queued(&mut input, &message) {
@@ -764,11 +781,7 @@ pub fn run() -> io::Result<()> {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": TOOLS.iter().map(|t| json!({
-                "name": t.name,
-                "description": description(t),
-                "inputSchema": schema(t),
-            })).chain(crate::agent::schemas()).collect::<Vec<_>>()})),
+            "tools/list" => Ok(catalog()),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let empty = Map::new();
