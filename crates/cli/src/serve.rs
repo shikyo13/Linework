@@ -684,6 +684,7 @@ fn send(stdout: &Mutex<io::Stdout>, value: &Value) -> io::Result<()> {
 /// thread of its own, so a long wait does not hold up the agent's other
 /// calls, and the client's cancel request (notifications/cancelled) ends it.
 pub fn run() -> io::Result<()> {
+    let mut client = String::from("mcp");
     let stdin = io::stdin();
     let stdout = Arc::new(Mutex::new(io::stdout()));
     // The waits in progress, by request id.
@@ -699,13 +700,19 @@ pub fn run() -> io::Result<()> {
         let message: Value = match serde_json::from_str(&line) {
             Ok(message) => message,
             Err(e) => {
+                crate::activity::Call::new("unknown", "mcp", &client).finish(1, "invalid JSON", &Value::Null);
                 send(&stdout, &answer(&Value::Null, Err((-32700, format!("not JSON: {e}")))))?;
                 continue;
             }
         };
+        let queued = (message["params"]["name"] == "show")
+            .then(|| crate::activity::Call::new("show", "mcp_batch", &client));
         if let Some(group) = crate::batch::queued(&mut input, &message) {
             for (id, result) in group {
                 let failed = result.is_err();
+                if let Some(span) = queued {
+                    span.finish(i32::from(failed), result.as_ref().err().map(String::as_str).unwrap_or(""), &Value::Null);
+                }
                 let text = result.unwrap_or_else(|e| e);
                 send(&stdout, &answer(&id, Ok(json!({"content": [{"type":"text","text":text}], "isError":failed}))))?;
             }
@@ -728,8 +735,14 @@ pub fn run() -> io::Result<()> {
             let flag = Arc::new(AtomicBool::new(false));
             waits.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), flag.clone());
             let (stdout, waits) = (stdout.clone(), waits.clone());
+            let span = crate::activity::Call::new("wait", "mcp", &client);
             std::thread::spawn(move || {
                 let (text, failed) = call_wait(&arguments, &flag);
+                if flag.load(Ordering::Relaxed) {
+                    span.finish(1, "cancelled", &Value::Null);
+                } else {
+                    span.finish(i32::from(failed), if failed { &text } else { "" }, &Value::Null);
+                }
                 waits.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.to_string());
                 // A cancelled request gets no answer.
                 if !flag.load(Ordering::Relaxed) {
@@ -740,6 +753,7 @@ pub fn run() -> io::Result<()> {
         }
         let result = match method {
             "initialize" => {
+                client = params["clientInfo"]["name"].as_str().unwrap_or("mcp").to_owned();
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
                 let version = VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(VERSIONS[0]);
                 Ok(json!({
@@ -759,7 +773,9 @@ pub fn run() -> io::Result<()> {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let empty = Map::new();
                 let arguments = params.get("arguments").and_then(Value::as_object).unwrap_or(&empty);
+                let span = crate::activity::Call::new(name, "mcp", &client);
                 let (text, failed) = call(name, arguments);
+                span.finish(i32::from(failed), if failed { &text } else { "" }, &Value::Null);
                 Ok(json!({"content": [{"type": "text", "text": text}], "isError": failed}))
             }
             other => Err((-32601, format!("no method {other}"))),

@@ -90,7 +90,14 @@ fn run() -> Result<i32, String> {
     }
     let out = io::stdout();
     let mut out = io::BufWriter::with_capacity(1 << 16, out.lock());
-    execute(argv, &mut out)
+    let op = argv.first().map(String::as_str).unwrap_or("help");
+    let call = activity::Call::new(op, "cli", activity::client());
+    let result = execute(argv, &mut out);
+    match &result {
+        Ok(code) => call.finish(*code, "", &serde_json::Value::Null),
+        Err(e) => call.finish(2, e, &serde_json::Value::Null),
+    }
+    result
 }
 
 /// Runs one lw command, given as its words after `lw`, writing its output to `out`.
@@ -639,6 +646,7 @@ fn code_places(s: &Settings, definitions: bool, name: &str, target: &str, began:
 }
 
 mod account;
+mod activity;
 mod agent;
 mod editfile;
 mod context;
