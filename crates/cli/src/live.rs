@@ -12,6 +12,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "events.rs"]
+mod events;
 type Identity = (u64, u64);
 fn identity(path: &Path) -> Option<Identity> {
     let m = fs::symlink_metadata(path).ok()?;
@@ -32,7 +34,9 @@ fn identity(path: &Path) -> Option<Identity> {
         if m.file_attributes() & 0x400 != 0 {
             return None;
         }
-        let file = fs::File::open(path).ok()?;
+        // Skip images still open for writing, including a direct copy in progress.
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::File::options().read(true).share_mode(5).open(path).ok()?;
         let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
         // SAFETY: file owns this handle throughout the call. The output
         // points to one writable structure and is used only on success.
@@ -53,6 +57,18 @@ struct Pending {
     // Request IDs are local to this connection. Only wait can run concurrently.
     calls: BTreeMap<String, (Value, bool)>,
     closed: bool,
+    wake: Option<mpsc::SyncSender<bool>>,
+}
+impl Pending {
+    fn complete(&mut self, id: &str) -> Option<(Value, bool)> {
+        let old = self.calls.remove(id);
+        if self.calls.is_empty() {
+            if let Some(tx) = self.wake.take() {
+                let _ = tx.try_send(true);
+            }
+        }
+        old
+    }
 }
 
 struct Worker {
@@ -139,13 +155,16 @@ impl Worker {
                     let Ok(reply) = serde_json::from_str::<Reply>(&line) else {
                         break;
                     };
-                    let waiting = pending.lock().unwrap().calls.remove(&reply.id.to_string());
+                    let waiting = pending.lock().unwrap().complete(&reply.id.to_string());
                     if waiting.is_some() && send(&line).is_err() {
                         break;
                     }
                 }
                 let mut state = pending.lock().unwrap();
                 state.closed = true;
+                if let Some(tx) = state.wake.take() {
+                    let _ = tx.try_send(true);
+                }
                 for (_, (id, _)) in std::mem::take(&mut state.calls) {
                     // Retrying an edit could apply it twice.
                     let _ = send(
@@ -205,7 +224,7 @@ impl Worker {
         if !matches!(state.calls.get(key), Some((_, true))) {
             return false;
         }
-        state.calls.remove(key);
+        state.complete(key);
         drop(state);
         let _ = self.write(line);
         true
@@ -213,11 +232,11 @@ impl Worker {
 }
 
 // The reader still owns the buffered input, including queued show batches.
-// Keep a guard through each synchronous dispatch. The timer can never cut
+// Keep a guard through each synchronous dispatch. A refresh can never cut
 // across a native edit. Forwarded requests stay pinned in Worker::pending.
 pub(super) struct Connection {
     inner: Arc<Mutex<Live>>,
-    shutdown: Option<mpsc::Sender<()>>,
+    shutdown: Option<mpsc::SyncSender<bool>>,
     watcher: Option<thread::JoinHandle<()>>,
 }
 
@@ -228,18 +247,26 @@ impl Connection {
             let client = message["params"]["clientInfo"]["name"]
                 .as_str().unwrap_or("mcp").to_owned();
             let shared = self.inner.clone();
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let change = tx.clone();
+            let images = events::Watch::new(&live.path, move || {
+                // Another queued notification covers the same pinned image.
+                let _ = change.try_send(true);
+            });
+            live.signal = Some(tx.clone());
             let label = client.to_ascii_lowercase();
             let name = ["codex", "claude", "antigravity", "gemini", "agy"]
                 .into_iter().find(|name| label.contains(name)).unwrap_or("mcp");
             let task = thread::Builder::new().name("lw-idle".into()).spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    rx.recv_timeout(Duration::from_secs(2))
-                {
-                    let Ok(mut state) = shared.try_lock() else { continue };
+                while let Ok(true) = images.recv(&rx, true) {
+                    let mut state = shared.lock().unwrap();
                     state.draining.retain(|w| !w.pending.lock().unwrap().calls.is_empty());
-                    if state.worker.as_ref().is_some_and(|w| !w.pending.lock().unwrap().calls.is_empty()) {
-                        continue;
+                    if let Some(worker) = &state.worker {
+                        let mut pending = worker.pending.lock().unwrap();
+                        if !pending.calls.is_empty() {
+                            pending.wake = state.signal.clone();
+                            continue;
+                        }
                     }
                     if state.failed.is_some_and(|(id, at)| at.elapsed() < Duration::from_secs(30)
                         && identity(&state.path) == Some(id))
@@ -262,7 +289,9 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.shutdown.take();
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(false);
+        }
         if let Some(task) = self.watcher.take() {
             let _ = task.join();
         }
@@ -296,6 +325,7 @@ pub(super) struct Live {
     draining: Vec<Worker>,
     version: String,
     client: &'static str,
+    signal: Option<mpsc::SyncSender<bool>>,
     receipt: Option<PathBuf>,
     last: Option<(Option<u32>, &'static str)>,
     failed: Option<(Identity, std::time::Instant)>,
@@ -319,6 +349,7 @@ impl Live {
             version: super::VERSIONS[0].into(),
             client: "",
             receipt: session_path(),
+            signal: None,
             last: None,
             failed: None,
         };
@@ -395,7 +426,10 @@ impl Live {
             }
         };
         if let Some(old) = std::mem::replace(&mut self.worker, replacement) {
-            if !old.pending.lock().unwrap().calls.is_empty() {
+            let mut pending = old.pending.lock().unwrap();
+            if !pending.calls.is_empty() {
+                pending.wake = self.signal.clone();
+                drop(pending);
                 self.draining.push(old);
             }
         }
