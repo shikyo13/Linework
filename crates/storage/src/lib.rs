@@ -26,6 +26,21 @@ mod save_journal;
 mod inplace;
 #[cfg(windows)]
 pub use save_journal::set_save_journal;
+
+/// Number of directory entries for this open file on Windows. A caller
+/// tracking a single path can refuse to replace a file with other names.
+#[cfg(windows)]
+pub fn hard_link_count(file: &std::fs::File) -> std::io::Result<u32> {
+    checkpoint::link_count(file)
+}
+
+/// Fill a raw byte range without decoding it. A short read returns UnexpectedEof.
+/// On Windows this can move the file cursor. Use explicit offsets throughout
+/// when sharing a file with other readers.
+pub fn read_bytes_at(file: &File, offset: u64, target: &mut [u8]) -> io::Result<()> {
+    offset.checked_add(target.len() as u64).ok_or_else(|| invalid("range overflow"))?;
+    read_at(file, offset, target)
+}
 mod parallel;
 mod patched;
 mod search;
