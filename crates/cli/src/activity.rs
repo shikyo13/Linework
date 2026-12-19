@@ -150,6 +150,16 @@ impl Call {
             "unstable"
         } else if code == 0 {
             "ok"
+        } else if matches!(TOOL, "lw" | "lw-workspace")
+            && self.op == "outline" && code == 1 && error.is_empty() && self.via == "cli"
+        {
+            "no_outline"
+        } else if self.op == "outline" && code == 2 && error.contains("MiB that code is parsed for") {
+            "size_limit"
+        } else if self.op == "outline" && code == 2 && (error.ends_with("not UTF-8 text") || error.ends_with("not valid UTF-16 text")) {
+            "encoding"
+        } else if self.op == "outline" && code == 2 && error.contains("Broken pipe") {
+            "closed_pipe"
         } else if TOOL == "lw"
             && self.via == "cli"
             && code == 1
