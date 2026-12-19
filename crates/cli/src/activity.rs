@@ -187,7 +187,14 @@ impl Call {
             "queue_ms":value["queued_ms"].as_u64().unwrap_or(0),"regression":state,
             "cached":count("cached"),"restored":count("restored"),"steps":steps.len()});
         // Logging must never alter the command's output, exit status or repository.
-        let _ = append(now.as_secs() / 86400, &row);
+        let day = now.as_secs() / 86400;
+        if cfg!(windows) && self.via == "cli" {
+            // A one-shot Windows process pays for a still-open writer at exit.
+            // Drop it here, including on errors. MCP reuses the daily handle.
+            let _ = append(day, &row, &mut None);
+        } else if let Ok(mut log) = LOG.lock() {
+            let _ = append(day, &row, &mut log);
+        }
     }
 }
 
@@ -234,10 +241,7 @@ fn open(dir: &Path, day: u64) -> io::Result<File> {
     Ok(file)
 }
 
-fn append(day: u64, row: &Value) -> io::Result<()> {
-    let mut log = LOG
-        .lock()
-        .map_err(|_| io::Error::other("log unavailable"))?;
+fn append(day: u64, row: &Value, log: &mut Option<(u64, File)>) -> io::Result<()> {
     if log.as_ref().map(|v| v.0) != Some(day) {
         let base = env::var_os("RUNWAY_HOME")
             .map(std::path::PathBuf::from)
