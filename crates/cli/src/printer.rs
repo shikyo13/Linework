@@ -925,12 +925,14 @@ impl<'a> FileOut<'a> {
                 }
                 if line.after_break {
                     self.context_break_now();
+                    continue;
                 }
+                // A scoped search can begin, or end, outside any definition.
+                self.heading();
                 let key = chain.iter().map(|s| format!("{} {}", s.kind, s.name)).collect::<Vec<_>>().join(" > ");
                 if !chain.is_empty() && shown.as_deref() != Some(key.as_str()) {
                     let inner = chain.last().expect("not empty");
                     let span = if inner.line == inner.end_line { format!("line {}", inner.line) } else { format!("lines {}-{}", inner.line, inner.end_line) };
-                    self.heading();
                     self.out.extend_from_slice(format!("  {key} ({span})").as_bytes());
                     self.out.extend_from_slice(look.end);
                 }

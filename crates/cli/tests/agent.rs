@@ -54,6 +54,53 @@ fn body(v: &Value) -> &str {
     v["result"]["content"][0]["text"].as_str().unwrap()
 }
 #[test]
+fn scoped_search_groups_even_unscoped_lines_under_their_path() {
+    let d = tempdir().unwrap();
+    let file = d.path().join("input.rs");
+    fs::write(&file, "// needle\n// context\n\n\n\n// needle\n").unwrap();
+    let args = json!({"path":file, "pattern":"needle", "scope":true, "context":1});
+    let responses = server(d.path(), &[call(1, "search", args)]);
+    let text = body(&responses[0]);
+    assert!(text.starts_with(&format!("{}\n1:// needle", file.display())), "{text}");
+    assert!(text.contains("\n--\n") && !text.contains("\n0-") && text.ends_with("6:// needle\n"), "{text}");
+}
+
+#[test]
+fn search_tools_read_without_granting_file_output() {
+    let d = tempdir().unwrap();
+    let file = d.path().join("input.txt");
+    fs::write(&file, "one\ntwo(1)\nthree\n").unwrap();
+    let list = server(d.path(), &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})]);
+    let tools = list[0]["result"]["tools"].as_array().unwrap();
+    let by_name = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap();
+    for (read, export) in [("search", "find"), ("search_count", "count")] {
+        let out = d.path().join(export);
+        assert_eq!(by_name(read)["annotations"]["readOnlyHint"], true);
+        assert!(by_name(read)["inputSchema"]["properties"].get("output").is_none());
+        assert!(by_name(export)["inputSchema"]["properties"].get("output").is_some());
+        let mut args = json!({"path":file, "pattern":"two(1)", "fixed":true});
+        let plain = call(1, read, args.clone());
+        args["json"] = json!(true);
+        let structured = call(2, read, args.clone());
+        args.as_object_mut().unwrap().remove("json");
+        args["output"] = json!(out);
+        let denied = call(3, read, args.clone());
+        let results = server(d.path(), &[plain, structured, denied.clone()]);
+        let expected = if read == "search" { "input.txt\n2:two(1)" } else { ":1" };
+        let text = body(&results[0]);
+        assert!(text.contains("input.txt") && text.trim_end().ends_with(expected), "{text}");
+        assert!(body(&results[1]).contains("\"summary\""));
+        assert_eq!(results[2]["result"]["isError"], true);
+        assert!(!out.exists());
+        body(&server(d.path(), &[call(4, export, args)])[0]);
+        assert!(out.is_file());
+        fs::write(&out, "unchanged").unwrap();
+        assert_eq!(server(d.path(), &[denied])[0]["result"]["isError"], true);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "unchanged");
+    }
+}
+
+#[test]
 fn search_alias_uses_find_even_for_command_names_and_literal_search() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

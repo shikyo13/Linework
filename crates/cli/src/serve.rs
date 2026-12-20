@@ -123,6 +123,27 @@ struct Tool {
 }
 
 const TOOLS: &[Tool] = &[
+    // These contracts never include a file destination. argv validates every
+    // field against the selected contract before dispatching the shared engine.
+    Tool {
+        name: "search",
+        fixed: &["-H", "-n", "--heading"],
+        fields: &[
+            field("json", Kind::Flag, "--json", false, "Return structured matches and a summary in place of plain numbered results"),
+            PATTERN, PATH, PATTERNS, IGNORE_CASE, SMART, FIXED, WORD, LINE, INVERT, MULTILINE, PCRE2, CONTEXT, BEFORE, AFTER, ONLY, MAX_LINES, SCOPE,
+            NAMES_ONLY, WITHOUT, GLOB, TYPE, TYPE_NOT, NEAR, NEAR_BEFORE, NEAR_AFTER, AND, NOT, CHANGED, MARK, SINCE, UNTIL, HIDDEN, NO_IGNORE, FOLLOW,
+            DEPTH, MAX_SIZE, ENCODING, ZIP, SORT, WHOLE_LINES, BUDGET_FIELD,
+        ],
+    },
+    Tool {
+        name: "search_count",
+        fixed: &["-H", "-n"],
+        fields: &[
+            field("json", Kind::Flag, "--json", false, "Return structured matches and a summary in place of plain numbered results"),
+            PATTERN, PATH, PATTERNS, IGNORE_CASE, SMART, FIXED, WORD, LINE, INVERT, MULTILINE, PCRE2, COUNT_MATCHES, GLOB, TYPE, TYPE_NOT, NEAR,
+            NEAR_AFTER, AND, NOT, CHANGED, MARK, SINCE, UNTIL, HIDDEN, NO_IGNORE, FOLLOW, DEPTH, MAX_SIZE, ENCODING, ZIP, BUDGET_FIELD,
+        ],
+    },
     Tool {
         name: "find",
         fixed: &["--json"],
@@ -376,6 +397,8 @@ fn schema(tool: &Tool) -> Value {
 /// A tool's description: which familiar tool it stands in for, then its help page.
 fn description(tool: &Tool) -> String {
     let instead = match tool.name {
+        "search" => return "Read-only text or regex search in a file or directory. Returns matching lines and locations. Use fixed=true for literal code. Use find for file export.".into(),
+        "search_count" => return "Read-only search returning counts by file. Use fixed=true for literal code. Use count for file export.".into(),
         "split" => "Use in place of split to cut a file of any size into pieces by lines, bytes or count.\n\n",
         "cut" => "Use in place of cut or awk -F to take fields or bytes from every line of a file of any size.\n\n",
         "sort" => "Use in place of sort to sort, deduplicate (unique), merge or check files of any size, \
@@ -410,7 +433,12 @@ fn argv(tool: &Tool, arguments: &Map<String, Value>) -> Result<Vec<String>, Stri
             return Err(format!("{} has no field {key}", tool.name));
         }
     }
-    let mut options = vec![tool.name.to_owned()];
+    let command = match tool.name {
+        "search" => "find",
+        "search_count" => "count",
+        name => name,
+    };
+    let mut options = vec![command.to_owned()];
     options.extend(tool.fixed.iter().map(|s| (*s).to_owned()));
     let mut places = Vec::new();
     let text = |v: &Value, name: &str| v.as_str().map(str::to_owned).ok_or(format!("{name} must be text"));
@@ -645,11 +673,18 @@ impl Write for Capped {
 }
 
 fn catalog() -> Value {
-    json!({"tools": TOOLS.iter().map(|t| json!({
-        "name": t.name,
-        "description": description(t),
-        "inputSchema": schema(t),
-    })).chain(crate::agent::schemas()).collect::<Vec<_>>()})
+    let tools = TOOLS.iter().map(|t| {
+        let mut item = json!({
+            "name": t.name,
+            "description": description(t),
+            "inputSchema": schema(t),
+        });
+        if matches!(t.name, "search" | "search_count") {
+            item["annotations"] = json!({"readOnlyHint": true});
+        }
+        item
+    });
+    json!({"tools": tools.chain(crate::agent::schemas()).collect::<Vec<_>>()})
 }
 
 fn answer(id: &Value, result: Result<Value, (i64, String)>) -> Value {
