@@ -87,7 +87,7 @@ impl Call {
         let start = Instant::now();
         let ops = match TOOL {
             "runway" => "run check auto isolate cache usage observe discover setup doctor test verify build lint affected project resources start status cancel help",
-            "lw" | "lw-workspace" => "investigate query compare edit context batch diagnose find search count lines info replace undo changes files defs uses outline show wait open help split cut sort look kept",
+            "lw" | "lw-workspace" => "investigate query compare edit context batch diagnose find search search_count count lines info replace undo changes files defs uses outline show wait open help split cut sort look kept",
             _ => "init status add unstage commit branch switch checkout restore reflog verify recover diff merge resolve revert undo-actor clone push fetch pull bundle receive git review trial session lw checkpoint timeline restore-point check green symbols experiment dependencies undo-work log ls tag show history capture edit undo",
         };
         let op = label(
@@ -196,6 +196,17 @@ impl Call {
             let _ = append(day, &row, &mut log);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_search_count_has_its_own_activity_label() {
+    for client in ["codex", "claude", "antigravity"] {
+        let call = Call::new("search_count", "mcp", client);
+        assert_eq!(call.op, "search_count");
+        assert_eq!(call.agent, client);
+    }
+    assert_eq!(Call::new("search_count_extra", "mcp", "codex").op, "unknown");
 }
 
 fn open(dir: &Path, day: u64) -> io::Result<File> {
