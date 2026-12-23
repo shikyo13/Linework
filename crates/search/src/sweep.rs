@@ -7,6 +7,7 @@
 use crate::account::{self, Step};
 use crate::crew;
 use crate::input::has_mark;
+use crate::pieces;
 use crate::read::{self, Reached, Reader};
 use crate::turns::Turns;
 use crate::walk::{self, Found};
@@ -218,10 +219,10 @@ pub fn files(root: &Path, options: walk::Options, whole: bool, visit: &Visit<'_>
     walked(root, options, &reader, visit)
 }
 
-/// `files`, except that a file over 16 MiB that is text by its head is not
-/// read on but listed in `Gathered::large`, for the caller to search in pieces.
+/// `files`, except that a file large enough to be worth searching in pieces
+/// and text by its head is not read on but listed in `Gathered::large`.
 pub fn files_but_large(root: &Path, options: walk::Options, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
-    let reader = Reader { leave_large: true, ..reader(whole, options.threads) };
+    let reader = Reader { leave_over: pieces::worth_cutting(options.threads), ..reader(whole, options.threads) };
     walked(root, options, &reader, visit)
 }
 
@@ -272,7 +273,7 @@ fn listed<T: Sync>(list: &[T], threads: usize, whole: bool, visit: &Visit<'_>, f
 fn reader(whole: bool, threads: usize) -> Reader<'static> {
     static NEVER: AtomicBool = AtomicBool::new(false);
     static UNWATCHED: AtomicU64 = AtomicU64::new(0);
-    Reader { whole, sizes_fresh: true, leave_large: false, stop: &NEVER, bytes: &UNWATCHED, turns: Turns::new(threads) }
+    Reader { whole, sizes_fresh: true, leave_over: u64::MAX, stop: &NEVER, bytes: &UNWATCHED, turns: Turns::new(threads) }
 }
 
 fn visit_one((gathered, wide): &mut Scratch, found: &Found, reader: &Reader, visit: &Visit<'_>) {
@@ -304,7 +305,7 @@ fn visit_one((gathered, wide): &mut Scratch, found: &Found, reader: &Reader, vis
             gathered.times.push(times);
         }
     }
-    read::release(&mut content);
+    read::release(reached, &mut content);
     gathered.content = content;
 }
 

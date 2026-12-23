@@ -6,7 +6,7 @@
 use crate::{
     crew,
     read::{self, Reached, Reader},
-    turns::Turns,
+    turns::{Turns, LARGE},
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -81,7 +81,8 @@ pub fn stream(files: &dyn Files, options: Options, stop: &AtomicBool, progress: 
     let Options { threads, whole, leave_large } = options;
     let count = files.len();
     let threads = if threads == 0 { crew::reading_threads() } else { threads };
-    let reader = Reader { whole, sizes_fresh: false, leave_large, stop, bytes: &progress.bytes, turns: Turns::new(options.threads) };
+    let leave_over = if leave_large { LARGE } else { u64::MAX };
+    let reader = Reader { whole, sizes_fresh: false, leave_over, stop, bytes: &progress.bytes, turns: Turns::new(options.threads) };
     let next = AtomicUsize::new(0);
     let parts = crew::run(threads.min(count), |member| {
         let mut totals = Totals::default();
@@ -112,7 +113,7 @@ pub fn stream(files: &dyn Files, options: Options, stop: &AtomicBool, progress: 
             visit(i, read);
             totals.files += 1;
             progress.files.fetch_add(1, Ordering::Relaxed);
-            read::release(&mut content);
+            read::release(reached, &mut content);
         }
         totals
     });

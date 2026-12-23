@@ -11,6 +11,7 @@ use crate::{
     account::{self, Step},
     crew::{self, Member},
     input::read_at,
+    turns::LARGE,
 };
 use std::{
     fs::{File, Metadata},
@@ -26,6 +27,14 @@ use std::{
 const PIECE: u64 = 4 << 20;
 /// How far past a piece is read at first, to reach the end of its last line.
 const REACH: usize = 64 << 10;
+
+/// The size over which a file is searched faster in pieces than whole on this
+/// many threads, 0 for as many as there are. One thread gains only from not
+/// needing memory for the whole file, which starts to outweigh counting the
+/// lines of every piece at about 24 MiB.
+pub fn worth_cutting(threads: usize) -> u64 {
+    if threads == 1 { 24 << 20 } else { LARGE }
+}
 
 /// The lines that start in one piece of a file.
 pub struct Lines<'b> {
