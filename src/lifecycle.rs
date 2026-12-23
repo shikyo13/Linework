@@ -387,91 +387,6 @@ impl App {
         });
         self.notice("Saving…");
     }
-    pub(super) fn reload_disk(&mut self, i: usize) {
-        let b = &self.buffers[i];
-        let Some(path) = b.path.clone() else { return };
-        let (id, rev, tx) = (b.id, b.rev, self.tx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(Worker::Recoded(
-                id,
-                rev,
-                Document::open(&path).map_err(|e| e.to_string()),
-            ));
-        });
-    }
-    fn adopt_reloaded(&mut self, i: usize, doc: Document) -> io::Result<()> {
-        let id = self.buffers[i].id;
-        let target = self.buffers[i].path.as_deref().map(state::key);
-        if target != doc.path().map(state::key) || doc.disk_changed()? {
-            return Err(io::Error::other(
-                "File changed while reloading. Reload again to read its current version.",
-            ));
-        }
-        let old_native = self.buffers[i].native;
-        let large = doc.len() > LARGE;
-        let sample = doc.read(0, doc.len().min(8192) as usize)?;
-        let language = if self.buffers[i].manual {
-            self.buffers[i].lang.clone()
-        } else {
-            language_for(
-                &self.prefs,
-                self.buffers[i].path.as_deref(),
-                &String::from_utf8_lossy(&sample),
-            )
-        };
-        let positions = [0, 1].map(|p| {
-            (self.assigned[p] == Some(id))
-                .then(|| events::point(p, self.editors[p].caret() as u64).min(doc.len()))
-        });
-        let native = if large {
-            0
-        } else {
-            let bytes = doc.read(0, doc.len() as usize)?;
-            let handle = if old_native != 0 {
-                old_native
-            } else {
-                msg(self.bridge.hwnd(), CREATEDOCUMENT, 0, 0)
-            };
-            if handle == 0 {
-                return Err(io::Error::other("Could not create the reloaded document"));
-            }
-            quiet(|| {
-                msg(self.bridge.hwnd(), SETDOCPOINTER, 0, handle);
-                self.bridge.send(SETREADONLY, 0, 0);
-                self.bridge.set_bytes(&bytes);
-                self.bridge.send(EMPTYUNDOBUFFER, 0, 0);
-                self.bridge.send(SETSAVEPOINT, 0, 0);
-            });
-            handle
-        };
-        self.forget_view(id);
-        let b = &mut self.buffers[i];
-        b.recovery_cancel.store(true, Ordering::Relaxed);
-        b.recovery_cancel = Arc::default();
-        b.rev += 1;
-        b.synced = b.rev;
-        b.save_epoch = Some(b.rev);
-        b.dirty = false;
-        b.forced_dirty = false;
-        b.lang = language;
-        b.last = b.last.min(doc.len());
-        b.marks.retain(|m| *m <= doc.len());
-        b.doc = doc;
-        b.native = native;
-        b.large = large;
-        for (p, pos) in positions.into_iter().enumerate() {
-            if let Some(at) = pos {
-                self.editors[p].document_changed_outside_view(0);
-                self.bind(p, i, at);
-            }
-        }
-        if old_native != 0 && old_native != native {
-            msg(self.bridge.hwnd(), RELEASEDOCUMENT, 0, old_native);
-        }
-        self.saved_state = false;
-        self.layout();
-        Ok(())
-    }
     pub(super) fn close_tab(&mut self, i: usize) {
         if i >= self.buffers.len() {
             return;
@@ -744,6 +659,8 @@ impl App {
             if status.is_empty() {
                 status = if b.follow {
                     "Following file · read-only".into()
+                } else if let Some(text) = b.disk_status() {
+                    text.into()
                 } else if b.large && !b.doc.indexing_complete() {
                     format!(
                         "Indexing · {:.0}%",
@@ -1086,23 +1003,7 @@ impl App {
                 }
             }
             Event::Activated => {
-                let docs: Vec<_> = self
-                    .buffers
-                    .iter()
-                    .filter(|b| !b.saving && !b.follow && b.path.is_some())
-                    .map(|b| (b.id, b.rev, b.doc.clone()))
-                    .collect();
-                if !docs.is_empty() {
-                    let tx = self.tx.clone();
-                    std::thread::spawn(move || {
-                        let changes = docs
-                            .into_iter()
-                            .filter(|(_, _, d)| d.disk_changed().unwrap_or(false))
-                            .map(|(id, r, _)| (id, r))
-                            .collect();
-                        let _ = tx.send(Worker::DiskChanged(changes));
-                    });
-                }
+                self.check_disk();
             }
             Event::SideWidth(px, done) => {
                 let before = self.sidebar_width();
@@ -1580,6 +1481,7 @@ impl App {
                 }
             }
         }
+        self.disk_tick();
         if self.tail_at.elapsed() > Duration::from_millis(750) {
             self.tail_at = Instant::now();
             for i in 0..self.buffers.len() {
@@ -1687,23 +1589,8 @@ impl App {
                     Err(e) => self.notice(e.to_string()),
                 }
             }
-            Worker::DiskChanged(changes) => {
-                let names = changes
-                    .into_iter()
-                    .filter_map(|(id, rev)| {
-                        self.idx(id)
-                            .map(|i| &self.buffers[i])
-                            .filter(|b| b.rev == rev && !b.saving)
-                            .map(|b| b.name.as_str())
-                    })
-                    .collect::<Vec<_>>();
-                if !names.is_empty() {
-                    self.notice(format!(
-                        "Changed on disk: {} · File → Compare changes or Reload from disk",
-                        names.join(", ")
-                    ));
-                }
-            }
+            Worker::OnDisk(files) => self.disk_seen(files),
+            Worker::Reread(id, rev, asked, new) => self.was_reread(id, rev, asked, new),
             Worker::Follow(id, rev, result) => {
                 let Some(i) = self.idx(id) else { return };
                 self.buffers[i].following_read = false;
@@ -2028,10 +1915,13 @@ impl App {
                 if let Some(i) = self.idx(id) {
                     if self.buffers[i].rev == rev && !self.buffers[i].saving {
                         match r {
-                            Ok(doc) => match self.adopt_reloaded(i, doc) {
-                                Ok(()) => self.notice("Reloaded file from disk"),
-                                Err(e) => self.notice(e.to_string()),
-                            },
+                            Ok(new) => {
+                                let old = self.buffers[i].doc.clone();
+                                match self.take_over(i, Reread { old, new, changes: None }) {
+                                    Ok(()) => self.notice("Reopened with another encoding"),
+                                    Err(e) => self.notice(e.to_string()),
+                                }
+                            }
                             Err(e) => self.notice(e),
                         }
                     }

@@ -129,6 +129,40 @@ impl Stamp {
             Err(e) => Err(e),
         }
     }
+    /// The same from the file's attributes alone. The file is opened for no
+    /// access, which Windows allows whatever another program does with it, and
+    /// which keeps no other program from replacing or deleting it.
+    fn look(p: &Path) -> io::Result<Option<Self>> {
+        let mut options = OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            options.access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        match options.open(p) {
+            Ok(f) => Ok(Some(Self::from(&f)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// How the file at a path looked at one moment, without its contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskState(Option<Stamp>);
+impl DiskState {
+    pub fn of(path: &Path) -> io::Result<Self> {
+        Stamp::look(path).map(Self)
+    }
+    pub fn exists(&self) -> bool {
+        self.0.is_some()
+    }
+    pub fn has_text(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| s.size > 0)
+    }
 }
 
 /// The exact existing destination selected for explicit overwrite, or a
@@ -172,6 +206,8 @@ pub struct Document {
     /// Original disk extents which must be isolated before the first edit.
     unprotected: Vec<Arc<Source>>,
     codec: Codec,
+    /// The encoding was named by the user, not found in the text.
+    codec_chosen: bool,
     saved_codec: Codec,
     emit_bom: bool,
     saved_bom: bool,
@@ -195,6 +231,7 @@ impl Clone for Document {
             accepted_appends: self.accepted_appends.clone(),
             unprotected: self.unprotected.clone(),
             codec: self.codec,
+            codec_chosen: self.codec_chosen,
             saved_codec: self.saved_codec,
             emit_bom: self.emit_bom,
             saved_bom: self.saved_bom,
@@ -220,6 +257,7 @@ impl Document {
             accepted_appends: Arc::default(),
             unprotected: Vec::new(),
             codec: Codec::Utf8,
+            codec_chosen: false,
             saved_codec: Codec::Utf8,
             emit_bom: false,
             saved_bom: false,
@@ -365,6 +403,7 @@ impl Document {
             accepted_appends: Arc::default(),
             unprotected,
             codec,
+            codec_chosen: forced.is_some(),
             saved_codec: codec,
             emit_bom: emit,
             saved_bom: emit,
@@ -423,6 +462,7 @@ impl Document {
         let codec = Codec::named(encoding)?;
         self.protect_edit_base()?;
         self.codec = codec;
+        self.codec_chosen = true;
         self.emit_bom = !self.codec.bom().is_empty();
         Ok(())
     }
@@ -686,6 +726,20 @@ impl Document {
             false
         }
     }
+    /// Whether the file still is what this document was read from or saved as.
+    /// A document without a file has nothing that could have changed.
+    pub fn is_current(&self, disk: &DiskState) -> bool {
+        self.stamp.is_none() || self.stamp == disk.0
+    }
+    /// The document as its file is now, in the encoding chosen for it if one was.
+    pub fn reread(&self, path: &Path) -> io::Result<Self> {
+        let chosen = self.codec_chosen.then_some(self.saved_codec);
+        match Self::open_core(path, chosen) {
+            // The file is in another encoding now.
+            Err(_) if chosen.is_some() => Self::open(path),
+            r => r,
+        }
+    }
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
         self.save_internal(path, None)
     }
@@ -877,7 +931,7 @@ impl Document {
             self.saved_disk_digest = None;
             self.version += 1;
         } else {
-            let mut fresh = Self::open(&path)?;
+            let mut fresh = self.reread(&path)?;
             fresh.version = self.version + 1;
             *self = fresh;
         }

@@ -1,6 +1,9 @@
 use super::*;
 use linework_project::{ToolMode, UserTool};
-use linework_storage::Fold;
+use linework_storage::{DiskState, Fold};
+
+#[path = "disk_change_regressions.rs"]
+mod disk_change_regressions;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -255,7 +258,7 @@ fn bookmarks_and_preferences(app: &mut App, dir: &Path) {
     assert!(app.buffers[i].doc.read(0, 64).unwrap().ends_with(b"1"));
     fs::write(dir.join("sort.txt"), "changed on disk").unwrap();
     app.reload_disk(i);
-    wait_worker(app, |w| matches!(w, Worker::Recoded(..)));
+    wait_worker(app, |w| matches!(w, Worker::Reread(..)));
     assert_eq!(app.buffers[i].id, id);
     assert_eq!(app.buffers[i].doc.read(0, 64).unwrap(), b"changed on disk");
     assert_ne!(app.assigned[app.active], Some(id));
@@ -523,6 +526,7 @@ fn real_window_checkpoints_packages_folds_and_accessible_controls() {
     app.cancel_job("find");
     native_file_and_package_events(&mut app, dir.path());
     bookmarks_and_preferences(&mut app, dir.path());
+    disk_change_regressions::changed_files(&mut app, dir.path());
     paged_filter_and_native_controls(&mut app, dir.path());
     crate::npp::shutdown(&mut app);
     destroy(app.h);
