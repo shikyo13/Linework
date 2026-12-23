@@ -1,7 +1,13 @@
 //! A limit on how many large files are in memory at once, for searches that
 //! read with more threads than there is memory for.
+//!
+//! The buffer one large file was read into serves the next: Windows clears
+//! every page of new memory, which takes about as long as reading the file.
 use crate::crew;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::{
+    mem,
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+};
 
 /// Files larger than this take turns.
 pub const LARGE: u64 = 16 << 20;
@@ -9,32 +15,64 @@ pub const LARGE: u64 = 16 << 20;
 /// The turns of one search, shared by its threads.
 pub struct Turns {
     most: usize,
-    held: Mutex<usize>,
+    state: Mutex<State>,
     freed: Condvar,
 }
 
+#[derive(Default)]
+struct State {
+    held: usize,
+    /// Buffers of large files that are done with. Together with those in use there are never more than `most`.
+    spare: Vec<Vec<u8>>,
+}
+
 /// Held while a large file is in memory; the next one may be read once it is dropped.
-pub struct Turn<'a>(&'a Turns);
+pub struct Turn<'a> {
+    turns: &'a Turns,
+    /// The thread's own buffer, while it uses one that was lent to it.
+    own: Vec<u8>,
+}
 
 impl Turns {
     /// For a search told to use `threads` threads, each of which may then hold
     /// a large file; 0 when nobody said, for as many as keep the processors busy.
     pub fn new(threads: usize) -> Self {
         let most = if threads == 0 { crew::working_threads() } else { threads };
-        Self { most, held: Mutex::new(0), freed: Condvar::new() }
+        Self { most, state: Mutex::default(), freed: Condvar::new() }
     }
 
     pub fn wait(&self) -> Turn<'_> {
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut held = self.freed.wait_while(held, |held| *held >= self.most).unwrap_or_else(PoisonError::into_inner);
-        *held += 1;
-        Turn(self)
+        let waiting = |state: &mut State| state.held >= self.most;
+        self.freed.wait_while(self.state(), waiting).unwrap_or_else(PoisonError::into_inner).held += 1;
+        Turn { turns: self, own: Vec::new() }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Turn<'_> {
+    /// Moves what `content` holds so far into the buffer of an earlier large file, when one is spare.
+    pub(crate) fn lend(&mut self, content: &mut Vec<u8>) {
+        let spare = self.turns.state().spare.pop();
+        if let Some(mut spare) = spare {
+            spare.clear();
+            spare.extend_from_slice(content);
+            self.own = mem::replace(content, spare);
+        }
+    }
+
+    /// Ends the turn and leaves the large buffer in `content` to the next one.
+    pub(crate) fn give_back(mut self, content: &mut Vec<u8>) {
+        let large = mem::replace(content, mem::take(&mut self.own));
+        self.turns.state().spare.push(large);
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        *self.0.held.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        self.0.freed.notify_one();
+        self.turns.state().held -= 1;
+        self.turns.freed.notify_one();
     }
 }

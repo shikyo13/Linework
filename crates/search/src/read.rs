@@ -44,7 +44,7 @@ pub fn text(bytes: &[u8], complete: bool) -> Option<Cow<'_, [u8]>> {
 /// How far a file was read.
 pub(crate) enum Reached<'a> {
     /// To its end. A large file holds its turn until this is dropped.
-    End { _turn: Option<Turn<'a>> },
+    End { turn: Option<Turn<'a>> },
     /// The head held a zero byte, so the rest was left.
     Head,
     /// It is large, and the reader leaves large files to its caller.
@@ -110,8 +110,8 @@ pub(crate) struct Reader<'a> {
     pub whole: bool,
     /// The sizes come from a listing made just now, so a file of the listed size has been read whole.
     pub sizes_fresh: bool,
-    /// Read only the head of a large file and leave the rest to the caller.
-    pub leave_large: bool,
+    /// Read only the head of a text file over this size and leave the rest to the caller. Not less than `LARGE`.
+    pub leave_over: u64,
     /// Set to end the search: checked between the blocks of a file.
     pub stop: &'a AtomicBool,
     /// Counts the bytes as they are read.
@@ -124,6 +124,13 @@ impl Reader<'_> {
     /// UTF-16 text has zero bytes too; a file with its mark is read on and decoded.
     fn leaves(&self, head: &[u8]) -> bool {
         !self.whole && memchr::memchr(0, head).is_some() && !utf16_mark(head)
+    }
+
+    /// Waits until a large file, whose start is in `into`, may be read on.
+    fn large_turn(&self, into: &mut Vec<u8>) -> Turn<'_> {
+        let mut turn = self.turns.wait();
+        turn.lend(into);
+        turn
     }
 
     /// Reads a file into `into`. `path` ends with a zero; `listed` is the size a
@@ -156,10 +163,10 @@ impl Reader<'_> {
                     return Ok(Reached::Head);
                 }
                 if size > LARGE {
-                    if self.leave_large && got == HEAD {
+                    if size > self.leave_over && got == HEAD {
                         return Ok(Reached::Large);
                     }
-                    turn = Some(self.turns.wait());
+                    turn = Some(self.large_turn(into));
                 }
                 if got == HEAD {
                     reserve(into, expected - HEAD)?;
@@ -167,7 +174,7 @@ impl Reader<'_> {
             }
             // Anything but the listed size (a file that shrank or grew) is followed to its end.
             if got == 0 || (into.len() == listed && (self.sizes_fresh || got < want)) {
-                return Ok(Reached::End { _turn: turn });
+                return Ok(Reached::End { turn });
             }
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(Reached::Stopped);
@@ -178,19 +185,23 @@ impl Reader<'_> {
                     into.truncate(HEAD);
                     return Ok(Reached::Head);
                 }
-                if !self.sizes_fresh && self.leave_large {
+                if !self.sizes_fresh && into.len() as u64 > self.leave_over {
                     return Ok(Reached::Large);
                 }
-                turn = Some(self.turns.wait());
+                turn = Some(self.large_turn(into));
             }
             want = if got == want && into.len() < expected { (expected - into.len()).min(BLOCK) } else { into.len().clamp(HEAD, BLOCK) };
         }
     }
 }
 
-/// Gives the memory of a large file back, before its turn ends.
-pub(crate) fn release(content: &mut Vec<u8>) {
-    if content.capacity() as u64 > LARGE {
+/// Call when a file that was read into `content` is done with: the memory of a
+/// large one goes to the next large file.
+pub(crate) fn release(reached: Result<Reached, u32>, content: &mut Vec<u8>) {
+    if let Ok(Reached::End { turn: Some(turn) }) = reached {
+        turn.give_back(content);
+    } else if content.capacity() as u64 > LARGE {
+        // Reading it failed or was stopped.
         *content = Vec::new();
     }
 }
