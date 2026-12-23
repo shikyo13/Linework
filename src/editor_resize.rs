@@ -58,6 +58,7 @@ unsafe extern "system" fn proc(
         let result = DefSubclassProc(h, m, w, l);
         if m == WM_PAINT {
             crate::sidebar_grip::editor_painted(h as H);
+            crate::scroll_bar::follow(h as H);
         }
         result
     }

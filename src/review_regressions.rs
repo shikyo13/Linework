@@ -372,6 +372,28 @@ fn file_wide_edits_and_active_writer(app: &mut App, dir: &Path, i: usize, source
     assert_eq!(&fs::read(&path).unwrap()[..6], b"header");
     drop(writer);
 }
+fn scroll_bar_moves_the_text(app: &mut App, dir: &Path) {
+    let text: String = (0..900).map(|n| format!("line {n}\n")).collect();
+    fixture(app, &dir.join("scrolled.txt"), &text);
+    let (bar, editor) = (app.scroll[app.active], app.edit().hwnd());
+    let ask = |m| msg(editor, m, 0, 0);
+    let mouse = |m, y: i32| {
+        msg(bar, m, 1, (y as isize) << 16 | 5);
+        crate::scroll_bar::follow(editor);
+    };
+    let far = client(bar).1 * 2;
+    mouse(WM_LBUTTONDOWN, 5);
+    mouse(WM_MOUSEMOVE, far);
+    let end = ask(GETFIRSTVISIBLELINE);
+    assert_eq!(end + ask(LINESONSCREEN), ask(GETLINECOUNT), "dragged to the end");
+    mouse(WM_MOUSEMOVE, -far);
+    assert_eq!(ask(GETFIRSTVISIBLELINE), 0, "and back");
+    mouse(WM_LBUTTONUP, -far);
+    mouse(WM_LBUTTONDOWN, client(bar).1 - 5);
+    mouse(WM_LBUTTONUP, client(bar).1 - 5);
+    assert_eq!(ask(GETFIRSTVISIBLELINE), ask(LINESONSCREEN) - 1, "a page further");
+    assert_eq!(msg(bar, windows_sys::Win32::UI::WindowsAndMessaging::SBM_GETPOS, 0, 0), ask(GETFIRSTVISIBLELINE));
+}
 fn paged_filter_and_native_controls(app: &mut App, dir: &Path) {
     let path = dir.join("paged.txt");
     let prefix = b"header\nhidden sentinel\nTarget after fold\n";
@@ -527,6 +549,7 @@ fn real_window_checkpoints_packages_folds_and_accessible_controls() {
     native_file_and_package_events(&mut app, dir.path());
     bookmarks_and_preferences(&mut app, dir.path());
     disk_change_regressions::changed_files(&mut app, dir.path());
+    scroll_bar_moves_the_text(&mut app, dir.path());
     paged_filter_and_native_controls(&mut app, dir.path());
     crate::npp::shutdown(&mut app);
     destroy(app.h);

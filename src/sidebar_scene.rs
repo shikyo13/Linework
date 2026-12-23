@@ -427,11 +427,13 @@ impl Scene {
             self.top_end,
         )?;
         let delta = side - c.side;
+        // The left pane's bar moves with the split, and its text ends at the bar.
+        let near = c.px(crate::scroll_bar::WIDTH) + 4;
         for (_, v, [l, t, r, b]) in &self.panes {
             let shift = |x: i32| {
                 if (x - c.side).abs() <= 1 {
                     delta
-                } else if self.split.is_some_and(|s| (x - s).abs() <= 4) {
+                } else if self.split.is_some_and(|s| (-near..=4).contains(&(x - s))) {
                     delta / 2
                 } else {
                     0

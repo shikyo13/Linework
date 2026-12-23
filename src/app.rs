@@ -391,6 +391,8 @@ impl App {
         let editors = [Editor::create(h, 700)?, Editor::create(h, 701)?];
         for e in &editors {
             crate::editor_resize::install(e.hwnd());
+            // Its bar is a window of its own beside it.
+            e.send(SETVSCROLLBAR, 0, 0);
             e.set_dpi(dpi(h) as u32);
         }
         let bridge = Editor::create(h, 702)?;
@@ -430,12 +432,11 @@ impl App {
             child(h, 710, "SCROLLBAR", "", SBS_VERT as _),
             child(h, 711, "SCROLLBAR", "", SBS_VERT as _),
         ];
+        scroll.into_iter().for_each(crate::scroll_bar::install);
         for child in [
             list,
             editors[0].hwnd(),
             editors[1].hwnd(),
-            scroll[0],
-            scroll[1],
         ]
         .into_iter()
         .chain(panel_fields)
@@ -975,7 +976,7 @@ impl App {
             self.indentation(p, &b.lang);
             e.send(SETEOLMODE, eol_mode(&b.doc), 0);
             e.send(SETAUTOMATICFOLD, if b.large { 0 } else { 7 }, 0);
-            e.send(SETVSCROLLBAR, (!b.large) as usize, 0);
+            crate::scroll_bar::set_paged(self.scroll[p], b.large);
             e.send(SETMARGINTYPEN, 0, if b.large { 4 } else { 1 });
             if b.large {
                 e.send(SETMARGINWIDTHN, 0, size(self.h, 92) as isize);
@@ -1055,13 +1056,8 @@ impl App {
             }
         }
         let pos = events::view(p, base) + e.caret() as u64;
-        msg(self.scroll[p], 0xE2, 0, 30000);
-        msg(
-            self.scroll[p],
-            0xE0,
-            (u128::from(pos) * 30000 / u128::from(events::view(p, b.doc.len()).max(1))) as usize,
-            1,
-        );
+        let at = (u128::from(pos) * 30000 / u128::from(events::view(p, b.doc.len()).max(1))) as i32;
+        crate::scroll_bar::set(self.scroll[p], crate::scroll_bar::Range { at, last: 30000, page: 0 });
     }
     pub fn go(&mut self, position: u64, len: usize) {
         let Some(i) = self.current() else { return };

@@ -422,8 +422,6 @@ impl App {
                         self.list,
                         self.editors[0].hwnd(),
                         self.editors[1].hwnd(),
-                        self.scroll[0],
-                        self.scroll[1],
                     ]
                     .into_iter()
                     .chain(self.panel_fields)

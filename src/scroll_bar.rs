@@ -1,0 +1,258 @@
+//! The editors' scroll bars: slim, rounded and in the theme's colors. Each is
+//! still a standard scroll bar control, so other programs find one there, but
+//! Linework draws it and follows the mouse. Windows can only draw its own wide bar.
+use crate::{surface::Surface, win::*};
+use linework_editor::sci::*;
+use std::cell::Cell;
+use windows_sys::Win32::{
+    Foundation::HWND,
+    Graphics::Gdi::*,
+    UI::{Controls::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+
+/// The room a bar takes beside its editor.
+pub(crate) const WIDTH: i32 = 14;
+const THUMB: i32 = 7;
+/// Between the thumb and what stands right of the bar.
+const GAP: i32 = 2;
+const SHORTEST: i32 = 28;
+/// The bars' control ids follow the editors' at this distance.
+const FROM_EDITOR: i32 = 10;
+const REPEAT: usize = 1;
+/// `MK_SHIFT` in a mouse message.
+const SHIFT: usize = 4;
+
+/// Where the editor is: `at` of at most `last`, with `page` in view, or 0 if that is not known.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Range {
+    pub at: i32,
+    pub last: i32,
+    pub page: i32,
+}
+#[derive(Default)]
+struct State {
+    /// The bar moves through a paged file. Linework sets its place and answers its messages.
+    paged: Cell<bool>,
+    range: Cell<Range>,
+    hot: Cell<bool>,
+    /// The thumb is held: how far down it was taken, and where its top is now.
+    held: Cell<Option<(i32, i32)>>,
+    /// The track is held above (-1) or below (1) the thumb, and how far down the pointer is.
+    paging: Cell<Option<(i32, i32)>>,
+}
+
+pub(crate) fn install(bar: H) {
+    let data = Box::into_raw(Box::<State>::default());
+    unsafe {
+        if SetWindowSubclass(hwnd(bar), Some(proc), 1, data as usize) == 0 {
+            drop(Box::from_raw(data));
+        }
+    }
+}
+fn state(bar: H) -> Option<&'static State> {
+    let mut data = 0;
+    unsafe {
+        (bar != 0 && GetWindowSubclass(hwnd(bar), Some(proc), 1, &mut data) != 0)
+            .then(|| &*(data as *const State))
+    }
+}
+fn neighbor(h: H, distance: i32) -> H {
+    unsafe { GetDlgItem(GetParent(hwnd(h)), GetDlgCtrlID(hwnd(h)) + distance) as H }
+}
+
+/// A paged file shows its place in the whole file, any other the lines in view.
+pub(crate) fn set_paged(bar: H, paged: bool) {
+    if let Some(s) = state(bar) {
+        s.paged.set(paged);
+        follow(neighbor(bar, -FROM_EDITOR));
+    }
+}
+/// Bring the bar beside `editor` to the lines that are in view now.
+pub(crate) fn follow(editor: H) {
+    let bar = neighbor(editor, FROM_EDITOR);
+    if state(bar).is_none_or(|s| s.paged.get()) {
+        return;
+    }
+    let ask = |m, w| msg(editor, m, w, 0).clamp(0, i32::MAX as isize) as i32;
+    let at = ask(SCI_GETFIRSTVISIBLELINE, 0);
+    let page = ask(SCI_LINESONSCREEN, 0);
+    let rows = ask(SCI_VISIBLEFROMDOCLINE, ask(SCI_GETLINECOUNT, 0) as usize);
+    set(bar, Range { at, last: (rows - page).max(at), page });
+}
+pub(crate) fn set(bar: H, range: Range) {
+    let Some(s) = state(bar) else { return };
+    if s.range.replace(range) == range {
+        return;
+    }
+    // The control keeps the numbers for programs that ask it for them.
+    let info = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        nMin: 0,
+        nMax: range.last.saturating_add((range.page - 1).max(0)),
+        nPage: range.page as u32,
+        nPos: range.at,
+        nTrackPos: 0,
+    };
+    msg(bar, SBM_SETSCROLLINFO, 0, &info as *const SCROLLINFO as isize);
+    invalidate(bar);
+}
+
+/// The thumb's top and height, unless everything is in view.
+fn thumb(h: H, s: &State) -> Option<(i32, i32)> {
+    let r = s.range.get();
+    let gap = size(h, GAP);
+    let track = client(h).1 - 2 * gap;
+    let shortest = size(h, SHORTEST);
+    if r.last <= 0 || track <= shortest {
+        return None;
+    }
+    let share = track as i64 * r.page as i64 / (r.last as i64 + r.page as i64);
+    let height = (share as i32).max(shortest);
+    let top = s.held.get().map_or_else(
+        || ((track - height) as i64 * r.at.clamp(0, r.last) as i64 / r.last as i64) as i32,
+        |(_, top)| top.clamp(0, track - height),
+    );
+    Some((gap + top, height))
+}
+fn paint(h: H, s: &State, dc: HDC) {
+    let (w, ht) = client(h);
+    let page = msg(neighbor(h, -FROM_EDITOR), SCI_STYLEGETBACK, STYLE_DEFAULT as usize, 0);
+    fill(dc, rect(0, 0, w, ht), page as u32);
+    if let Some((top, height)) = thumb(h, s) {
+        let colors = colors(LIGHT.get());
+        let bright = s.hot.get() || s.held.get().is_some();
+        let width = size(h, THUMB);
+        let left = w - size(h, GAP) - width;
+        // In real pixels. A shape is drawn half a pixel inside its bounds on every side.
+        Surface::new(dc, 96).round(left - 1, top - 1, width + 1, height + 1, width / 2,
+            if bright { colors.bar_hot } else { colors.bar }, None);
+    }
+}
+
+fn scroll_to(h: H, s: &State, at: i32) {
+    if s.paged.get() {
+        tell(h, SB_THUMBTRACK, at);
+    } else {
+        msg(neighbor(h, -FROM_EDITOR), SCI_SETFIRSTVISIBLELINE, at.max(0) as usize, 0);
+    }
+}
+fn tell(h: H, what: i32, at: i32) {
+    let parent = unsafe { GetParent(hwnd(h)) } as H;
+    msg(parent, WM_VSCROLL, what as usize | (at.clamp(0, 0xffff) as usize) << 16, h);
+}
+/// Move by a page while the pointer is still beyond the thumb.
+fn page(h: H, s: &State) {
+    let (Some((way, y)), Some((top, height))) = (s.paging.get(), thumb(h, s)) else { return };
+    if !(way < 0 && y < top || way > 0 && y >= top + height) {
+        return;
+    }
+    if s.paged.get() {
+        tell(h, if way < 0 { SB_PAGEUP } else { SB_PAGEDOWN }, 0);
+    } else {
+        let r = s.range.get();
+        scroll_to(h, s, r.at.saturating_add(way * (r.page - 1).max(1)).min(r.last));
+        follow(neighbor(h, -FROM_EDITOR));
+    }
+}
+fn drag(h: H, s: &State, y: i32) {
+    let (Some((taken, _)), Some((_, height))) = (s.held.get(), thumb(h, s)) else { return };
+    let gap = size(h, GAP);
+    let way = client(h).1 - 2 * gap - height;
+    let top = (y - taken - gap).clamp(0, way.max(0));
+    s.held.set(Some((taken, top)));
+    let last = s.range.get().last as i64;
+    scroll_to(h, s, ((top as i64 * last + way as i64 / 2) / way.max(1) as i64) as i32);
+    invalidate(h);
+}
+
+unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize, id: usize, data: usize) -> isize {
+    unsafe {
+        let s = &*(data as *const State);
+        let bar = h as H;
+        let y = (l >> 16) as i16 as i32;
+        match m {
+            WM_PAINT => {
+                let mut ps = std::mem::zeroed();
+                let dc = BeginPaint(h, &mut ps);
+                let (w, ht) = client(bar);
+                buffered(dc, rect(0, 0, w, ht), |dc| paint(bar, s, dc));
+                EndPaint(h, &ps);
+                return 0;
+            }
+            WM_PRINTCLIENT => {
+                paint(bar, s, w as HDC);
+                return 0;
+            }
+            WM_ERASEBKGND => return 1,
+            WM_SIZE => {
+                invalidate(bar);
+                return 0;
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let Some((top, height)) = thumb(bar, s) else { return 0 };
+                SetCapture(h);
+                if (top..top + height).contains(&y) {
+                    s.held.set(Some((y - top, top - size(bar, GAP))));
+                    invalidate(bar);
+                } else if w & SHIFT != 0 {
+                    s.held.set(Some((height / 2, 0)));
+                    drag(bar, s, y);
+                } else {
+                    s.paging.set(Some((if y < top { -1 } else { 1 }, y)));
+                    page(bar, s);
+                    SetTimer(h, REPEAT, 300, None);
+                }
+                return 0;
+            }
+            WM_TIMER if w == REPEAT => {
+                page(bar, s);
+                SetTimer(h, REPEAT, 50, None);
+                return 0;
+            }
+            WM_MOUSEMOVE => {
+                if !s.hot.replace(true) {
+                    let mut leave = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: h,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut leave);
+                    invalidate(bar);
+                }
+                if s.held.get().is_some() {
+                    drag(bar, s, y);
+                } else if let Some((way, _)) = s.paging.get() {
+                    s.paging.set(Some((way, y)));
+                }
+                return 0;
+            }
+            WM_MOUSELEAVE => {
+                s.hot.set(false);
+                invalidate(bar);
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                ReleaseCapture();
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                KillTimer(h, REPEAT);
+                s.held.set(None);
+                s.paging.set(None);
+                invalidate(bar);
+                return 0;
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => return msg(neighbor(bar, -FROM_EDITOR), m, w, l),
+            // The control's own menu would move only the bar.
+            WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK => return 0,
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(h, Some(proc), id);
+                drop(Box::from_raw(data as *mut State));
+            }
+            _ => {}
+        }
+        DefSubclassProc(h, m, w, l)
+    }
+}
