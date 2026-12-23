@@ -59,8 +59,28 @@ Both programs with the same antivirus settings, output piped, medians of 5 to 7 
 | 10 GB log, all 84,139 matching lines numbered | 1.88 s | 0.57 s |
 
 `lw` produces byte-identical output and exit codes to ripgrep in all 241 compared command lines.
-ripgrep is still faster on regular expressions that match most lines of a very large file (counting
-`^2026` on the 10 GB log: 9.0 s against 15.8 s), where `lw` currently uses a single thread.
+Regular expressions that match most lines of a very large file are searched on several threads too:
+counting `^2026` on the 10 GB log takes `lw` 2.05 s and ripgrep 7.18 s.
+
+### Large files inside folders
+
+Text files over 16 MiB that a folder search comes across are cut at line ends into pieces of about
+4 MiB, which all threads share. Before, one thread read such a file whole and searched it alone.
+Medians of 3 to 25 runs, taken in turns with the version before, while other programs kept 6 to 11 of
+the 16 processors busy.
+
+| Search of a folder | Before | After |
+|-|-|-|
+| One 3 GB log, text that is nowhere | 1.23 s | 0.33 s |
+| The same, not in the file cache | 1.70 s | 0.44 s |
+| The same, counting `^2026`, which most lines match | 3.51 s | 0.66 s |
+| 16 files of 17 to 20 MB, counting a common word | 0.132 s | 0.067 s |
+| The same files, text that is nowhere | 0.059 s | 0.057 s |
+| Memory for the 3 GB log | 3,226 MB | 60 MB |
+
+A line can only be numbered once the lines before it are counted, so each thread first counts the
+lines of its piece, then waits for the pieces before it to be counted, then searches. The same order
+settles where a file's first zero byte is, which ends its search.
 
 ### Find in folder in the editor
 
@@ -144,9 +164,8 @@ other programs from writing to or truncating the file.
 
 ## Still open
 
-- Regular expressions that match most lines of a very large file run on one thread in `lw` and in
-  regular-expression Replace All; splitting them across threads as plain-text search already is
-  should close the gap with ripgrep.
+- Searches of a large file that look beyond a single line (`-U`, context lines, `-m`, `--and`, `--scope`)
+  or use `-P` run on one thread.
 - EmEditor's Replace All step on 10 GB takes 0.25 s against Linework's 0.59 s. EmEditor keeps the
   whole file mapped in memory after opening it; Linework deliberately does not hold large files open
   that way.

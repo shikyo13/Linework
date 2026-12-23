@@ -6,6 +6,7 @@
 //! crates here; the walk and the ignore rules are this crate's own.
 use crate::account::{self, Step};
 use crate::crew;
+use crate::input::has_mark;
 use crate::read::{self, Reached, Reader, Turns};
 use crate::walk::{self, Found};
 use std::{
@@ -30,7 +31,38 @@ pub struct Gathered {
     pub files_matched: u64,
     /// For each part: the file's modified, accessed and created times, for --sort.
     pub times: Vec<(u64, u64, u64)>,
+    /// Files `files_but_large` left to its caller.
+    pub large: Vec<Large>,
     content: Vec<u8>,
+}
+
+/// A large file with no zero byte in its head, of which nothing has been searched.
+pub struct Large {
+    /// Relative to the walk's root, with `/` between names.
+    pub path: String,
+    pub size: u64,
+    /// Its modified, accessed and created times.
+    pub times: (u64, u64, u64),
+    /// Whether it starts with a byte-order mark, so that its text is not simply its bytes.
+    pub marked: bool,
+}
+
+impl Gathered {
+    /// What one of the files left to the caller gave when the caller searched it.
+    pub fn of(file: Large, out: Vec<u8>, outcome: Outcome) -> Self {
+        let printed = !out.is_empty();
+        Self {
+            parts: if printed { vec![(file.path, 0..out.len())] } else { Vec::new() },
+            times: if printed { vec![file.times] } else { Vec::new() },
+            out,
+            files: 1,
+            bytes: file.size,
+            matched_lines: outcome.lines,
+            matches: outcome.matches,
+            files_matched: u64::from(outcome.lines > 0),
+            ..Self::default()
+        }
+    }
 }
 
 /// One matching line of a file's bytes.
@@ -177,13 +209,34 @@ pub type Visit<'a> = dyn Fn(&FileRead, &mut Vec<u8>) -> Outcome + Sync + 'a;
 /// on the reading thread. With `whole`, a file whose head holds a zero byte
 /// is read to its end too (binary files are then searched, not passed over).
 pub fn files(root: &Path, options: walk::Options, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
-    let reader = reader(whole);
-    walk::walk(root, options.reading(), Scratch::default, |scratch, found| visit_one(scratch, found, &reader, visit))
+    walked(root, options, &reader(whole), visit)
+}
+
+/// `files`, except that a file over 16 MiB that is text by its head is not
+/// read on but listed in `Gathered::large`, for the caller to search in pieces.
+pub fn files_but_large(root: &Path, options: walk::Options, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
+    walked(root, options, &Reader { leave_large: true, ..reader(whole) }, visit)
+}
+
+fn walked(root: &Path, options: walk::Options, reader: &Reader, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
+    walk::walk(root, options.reading(), Scratch::default, |scratch, found| visit_one(scratch, found, reader, visit))
         .map(|states| states.into_iter().map(|(gathered, ..)| gathered).collect())
 }
 
 /// `files` for a given list of files under `root` (paths relative to it, with their sizes); 0 threads for as many as suit it.
 pub fn files_listed(root: &Path, list: &[(String, u64)], threads: usize, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
+    listed(root, list, |(path, size)| (path, *size, (0, 0, 0)), threads, whole, visit)
+}
+
+/// Reads whole the files that `files_but_large` left, as `files` would have.
+pub fn files_left(root: &Path, list: &[Large], threads: usize, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
+    listed(root, list, |file| (&file.path, file.size, file.times), threads, whole, visit)
+}
+
+/// Reads each file of a list, of which `known` tells the path, the size and the times.
+fn listed<T: Sync>(
+    root: &Path, list: &[T], known: impl Fn(&T) -> (&str, u64, (u64, u64, u64)) + Sync, threads: usize, whole: bool, visit: &Visit<'_>,
+) -> std::io::Result<Vec<Gathered>> {
     use std::os::windows::ffi::OsStrExt;
     let base: Vec<u16> = std::path::absolute(root)?.as_os_str().encode_wide().collect();
     let (next, reader) = (AtomicUsize::new(0), reader(whole));
@@ -192,13 +245,14 @@ pub fn files_listed(root: &Path, list: &[(String, u64)], threads: usize, whole: 
         let mut scratch = Scratch::default();
         let mut wide = Vec::new();
         loop {
-            let Some((path, size)) = list.get(next.fetch_add(1, Ordering::Relaxed)) else { return scratch.0 };
+            let Some(file) = list.get(next.fetch_add(1, Ordering::Relaxed)) else { return scratch.0 };
+            let (path, size, (modified, accessed, created)) = known(file);
             member.found_work();
             wide.clear();
             wide.extend_from_slice(&base);
             wide.push(u16::from(b'\\'));
             wide.extend(path.encode_utf16().map(|unit| if unit == u16::from(b'/') { u16::from(b'\\') } else { unit }));
-            let found = Found { path, wide: &wide, size: *size, modified: 0, accessed: 0, created: 0 };
+            let found = Found { path, wide: &wide, size, modified, accessed, created };
             visit_one(&mut scratch, &found, &reader, visit);
         }
     }))
@@ -219,6 +273,10 @@ fn visit_one((gathered, wide): &mut Scratch, found: &Found, reader: &Reader, vis
     let reached = reader.file(wide, found.size, &mut content);
     // A file that cannot be opened is passed over; one left out for want of memory must not go unseen.
     assert!(!matches!(reached, Err(ERROR_NOT_ENOUGH_MEMORY)), "not enough memory to read {}", found.path);
+    let times = (found.modified, found.accessed, found.created);
+    if let Ok(Reached::Large) = reached {
+        gathered.large.push(Large { path: found.path.to_owned(), size: found.size, times, marked: has_mark(&content) });
+    }
     if let Ok(Reached::End { .. } | Reached::Head) = reached {
         gathered.files += 1;
         let complete = reader.whole || content.len() as u64 >= found.size;
@@ -232,7 +290,7 @@ fn visit_one((gathered, wide): &mut Scratch, found: &Found, reader: &Reader, vis
         gathered.files_matched += u64::from(outcome.lines > 0);
         if gathered.out.len() > from {
             gathered.parts.push((found.path.to_owned(), from..gathered.out.len()));
-            gathered.times.push((found.modified, found.accessed, found.created));
+            gathered.times.push(times);
         }
     }
     read::release(&mut content);

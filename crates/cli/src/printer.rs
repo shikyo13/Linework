@@ -438,6 +438,8 @@ pub struct FileOut<'a> {
     /// Width of line numbers and offsets with grep's -T: the digits of the file's size.
     width: usize,
     headed: bool,
+    /// Whether this is the output of one piece of a file, whose heading the whole file prints.
+    piece: bool,
     /// After a zero byte in convert mode: lines are counted, not printed.
     pub silenced: bool,
     /// Stop at the first selected line (-l, -q, --files-without-match).
@@ -471,6 +473,7 @@ impl<'a> FileOut<'a> {
             found: Found::default(),
             width,
             headed: false,
+            piece: false,
             silenced: false,
             stop_at_first,
             groups: Groups::new(),
@@ -501,12 +504,45 @@ impl<'a> FileOut<'a> {
         });
     }
 
+    /// Output for one piece of this file, to be taken in by `add_piece` in the file's order.
+    pub fn piece(&self) -> FileOut<'a> {
+        FileOut {
+            look: self.look,
+            query: self.query,
+            path: self.path.clone(),
+            absolute: self.absolute.clone(),
+            out: Vec::new(),
+            found: Found::default(),
+            width: self.width,
+            headed: false,
+            piece: true,
+            silenced: false,
+            stop_at_first: self.stop_at_first,
+            groups: Groups::new(),
+            deferred: None,
+            printed: 0,
+        }
+    }
+
+    /// Adds what a piece of the file printed and found.
+    pub fn add_piece(&mut self, piece: FileOut) {
+        if piece.headed && !self.headed {
+            self.heading();
+        }
+        self.out.extend_from_slice(&piece.out);
+        self.found.lines += piece.found.lines;
+        self.found.matches += piece.found.matches;
+    }
+
     fn heading(&mut self) {
         if self.headed || !self.look.heading || !self.look.paths {
             self.headed = true;
             return;
         }
         self.headed = true;
+        if self.piece {
+            return;
+        }
         let look = self.look;
         let link = look.links.as_ref().zip(self.absolute.as_deref()).map(|(links, abs)| links.url(abs, 1, 1));
         if let Some(url) = &link {

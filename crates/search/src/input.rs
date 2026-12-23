@@ -262,6 +262,11 @@ pub fn decode_bytes(bytes: &[u8], encoding: Encoding) -> std::borrow::Cow<'_, [u
     Cow::Owned(text.into_owned().into_bytes())
 }
 
+/// Whether a file with these first bytes starts with a byte-order mark, so that its text is not simply its bytes.
+pub fn has_mark(head: &[u8]) -> bool {
+    encoding_rs::Encoding::for_bom(head).is_some()
+}
+
 /// A stream decoded as `encoding` says.
 fn decode<'a>(inner: Box<dyn Read + Send + 'a>, encoding: Encoding) -> Box<dyn Read + Send + 'a> {
     match encoding {
