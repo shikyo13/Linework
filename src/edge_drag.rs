@@ -1,7 +1,13 @@
-//! A captured sidebar grip has its own input queue. An editor presenting a
-//! DirectWrite frame may block the main thread for a refresh. The grip can
-//! still commit the actual pointer position and post the newest editor layout.
-use crate::{events, frame, win::*};
+//! Dragging an edge between two parts of the window: the sidebar's right edge,
+//! or the divider before the preview. The grip that has the mouse then runs on
+//! a thread of its own. The main thread may need several refreshes to wrap and
+//! draw a text; the grip still puts the edge where the pointer is, and posts
+//! the newest place to the main window, which lays everything out behind it.
+//!
+//! What the edge moves are pictures of the texts, above all windows. The
+//! preview's page lies directly below them, so an edge that moves uncovers it
+//! at once.
+use crate::{events, frame, preview::{self, Beside}, win::*};
 use std::{
     cell::{Cell, RefCell},
     ptr::{null, null_mut},
@@ -12,14 +18,15 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::*,
-    System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+    Graphics::{Dwm::DwmFlush, Gdi::*},
+    System::{
+        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
+    },
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-#[path = "sidebar_scene.rs"]
 mod scene;
-#[path = "sidebar_visual.rs"]
 mod visual;
 
 const READY: u32 = WM_APP + 171;
@@ -32,15 +39,56 @@ const BEGIN: u32 = WM_APP + 177;
 const RESTORE: u32 = WM_APP + 178;
 const PANE: u32 = WM_APP + 179;
 const ART: u32 = WM_APP + 180;
+/// The main window gives a press on the divider to the grip: how far the strip
+/// begins to the right of the pointer. Until the grip has the mouse, the main
+/// window passes on what still comes to it.
+const TAKE: u32 = WM_APP + 182;
+const CARRY: u32 = WM_APP + 183;
+const DROP: u32 = WM_APP + 184;
+/// The pictures are on the screen, from this x on. The preview's page may come up below them.
+const COVERED: u32 = WM_APP + 185;
+/// `MK_LBUTTON` in a mouse message.
+const LEFT_BUTTON: usize = 1;
+/// How long the grip waits for the main thread before it goes on without pictures, in milliseconds.
+const PATIENCE: u32 = 250;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Sidebar,
+    Divider,
+}
+impl Edge {
+    fn event(self, x: i32, done: bool) -> events::Event {
+        match self {
+            Self::Sidebar => events::Event::SideWidth(x, done),
+            Self::Divider => events::Event::PreviewWidth(x, done),
+        }
+    }
+}
+/// As it travels in a message.
+impl From<usize> for Edge {
+    fn from(value: usize) -> Self {
+        if value == Self::Divider as usize { Self::Divider } else { Self::Sidebar }
+    }
+}
+/// Where the edges are: the sidebar's right one, and the divider's left one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Place {
+    side: i32,
+    divider: Option<i32>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Layout {
+    /// Whether the sidebar is.
     visible: bool,
     side: i32,
     width: i32,
     height: i32,
     dpi: i32,
     light: bool,
+    /// Whether the bar about zero bytes is there.
+    zeros: bool,
+    preview: Option<Beside>,
 }
 impl Layout {
     fn px(self, logical: i32) -> i32 {
@@ -50,6 +98,32 @@ impl Layout {
         let max = (self.width * 96 / self.dpi - 220).clamp(150, 900);
         (x * 96 / self.dpi).clamp(150, max) * self.dpi / 96
     }
+    fn place(self) -> Place {
+        Place { side: self.side, divider: self.preview.map(|p| p.divider) }
+    }
+    /// Where the texts' part of the window begins, below the tabs and the bar about zero bytes.
+    /// Whole pixels as the windows are laid out in, which cut off what the frame's rounds.
+    fn texts_top(self) -> i32 {
+        let bar = if self.zeros { frame::ZERO_BAR } else { 0 };
+        (frame::HEAD + frame::TABS) * self.dpi / 96 + bar * self.dpi / 96
+    }
+    /// The places once `edge` is at `x`. The preview may give way to the sidebar.
+    fn with(self, edge: Edge, x: i32) -> Place {
+        let side = if edge == Edge::Sidebar { self.from_pointer(x) } else { self.side };
+        let divider = self.preview.map(|p| {
+            let preferred = if edge == Edge::Divider {
+                preview::width_from(self.dpi, self.width, x)
+            } else {
+                p.preferred
+            };
+            self.width - preview::width_beside(self.dpi, self.width - side, preferred)
+        });
+        Place { side, divider }
+    }
+    /// What a drag cannot change. When this does, the drag is over.
+    fn fixed(self) -> (bool, i32, i32, i32, bool, Option<i32>) {
+        (self.visible, self.width, self.height, self.dpi, self.light, self.preview.map(|p| p.page))
+    }
 }
 
 struct Shared {
@@ -57,13 +131,20 @@ struct Shared {
     grip: AtomicIsize,
     layout: Mutex<Option<Layout>>,
     dragging: AtomicBool,
+    /// Pictures stand in for the texts.
+    pictured: AtomicBool,
     pending_move: AtomicBool,
     pending_art: AtomicBool,
     latest_x: AtomicI32,
     content: Mutex<Option<scene::Content>>,
-    images: Mutex<Vec<(H, scene::Pixels)>>,
+    /// New pictures of texts and what stands beside them, and what makes them.
+    images: Mutex<Vec<(H, visual::Picture)>>,
+    painter: Mutex<Option<visual::Painter>>,
 }
 impl Shared {
+    fn painter(&self) -> Option<visual::Painter> {
+        self.painter.lock().unwrap().clone()
+    }
     fn notify(&self, id: u32, w: usize, l: isize) -> bool {
         let host = self.host.load(Ordering::Acquire);
         host != 0 && unsafe { PostMessageW(hwnd(host), id, w, l) != 0 }
@@ -82,28 +163,60 @@ pub(crate) fn captured() -> bool {
             .is_some_and(|s| s.dragging.load(Ordering::Acquire))
     })
 }
+/// Whether pictures stand in for the texts, so that what their windows show is not seen.
+pub(crate) fn pictured() -> bool {
+    LINK.with_borrow(|link| {
+        link.as_ref()
+            .is_some_and(|s| s.pictured.load(Ordering::Acquire))
+    })
+}
+/// Whether a picture stands in for this window.
+pub(crate) fn stands_for(h: H) -> bool {
+    pictured() && scene::has(h)
+}
+fn tell_grip(id: u32, w: usize, l: isize) -> bool {
+    LINK.with_borrow(|link| {
+        let grip = link.as_ref().map_or(0, |s| s.grip.load(Ordering::Acquire));
+        grip != 0 && unsafe { PostMessageW(hwnd(grip), id, w, l) != 0 }
+    })
+}
+/// Give a press on the divider to the grip: `offset` is how far the strip
+/// begins to the right of the pointer. False if there is no grip.
+pub(crate) fn take_divider(offset: i32) -> bool {
+    tell_grip(TAKE, 0, offset as isize)
+}
+/// The pointer moved before the grip had the mouse.
+pub(crate) fn carry(x: i32) {
+    tell_grip(CARRY, 0, x as isize);
+}
+/// The button came up before the grip had the mouse.
+pub(crate) fn drop_at(x: i32) {
+    tell_grip(DROP, 0, x as isize);
+}
 pub(crate) fn start(host: H) {
     let shared = Arc::new(Shared {
         host: AtomicIsize::new(host),
         grip: AtomicIsize::new(0),
         layout: Mutex::new(None),
         dragging: AtomicBool::new(false),
+        pictured: AtomicBool::new(false),
         pending_move: AtomicBool::new(false),
         pending_art: AtomicBool::new(false),
         latest_x: AtomicI32::new(0),
         content: Mutex::new(None),
         images: Mutex::new(Vec::new()),
+        painter: Mutex::new(None),
     });
     let worker = Arc::clone(&shared);
     if std::thread::Builder::new()
-        .name("Sidebar input".into())
+        .name("Edge input".into())
         .spawn(move || run(host, worker))
         .is_ok()
     {
         LINK.replace(Some(shared));
     }
 }
-pub(crate) fn layout(host: H, visible: bool, side: i32, light: bool) {
+pub(crate) fn layout(host: H, visible: bool, side: i32, light: bool, zeros: bool, preview: Option<Beside>) {
     LINK.with_borrow(|link| {
         let Some(shared) = link else {
             return;
@@ -116,6 +229,8 @@ pub(crate) fn layout(host: H, visible: bool, side: i32, light: bool) {
             height,
             dpi: dpi(host),
             light,
+            zeros,
+            preview,
         };
         let mut previous = shared.layout.lock().unwrap();
         if *previous == Some(cfg) {
@@ -132,7 +247,7 @@ pub(crate) fn layout(host: H, visible: bool, side: i32, light: bool) {
     });
 }
 pub(crate) fn host_message(host: H, id: u32, w: usize, l: isize) -> bool {
-    if !matches!(id, READY | MOVE | END | ACK | LOST | BEGIN | RESTORE) {
+    if !matches!(id, READY | MOVE | END | ACK | LOST | BEGIN | COVERED | RESTORE) {
         return false;
     }
     LINK.with_borrow(|link| {
@@ -143,6 +258,7 @@ pub(crate) fn host_message(host: H, id: u32, w: usize, l: isize) -> bool {
             READY | LOST => {
                 if id == LOST {
                     scene::restore_sources();
+                    preview::raise(host, None);
                 }
                 OWNS_EDGE.set(id == READY);
                 frame::rendering::reset();
@@ -150,9 +266,12 @@ pub(crate) fn host_message(host: H, id: u32, w: usize, l: isize) -> bool {
             }
             BEGIN => {
                 shared.images.lock().unwrap().clear();
-                let content = scene::capture(host, l as i32);
-                *shared.content.lock().unwrap() = Some(content);
+                if let Some(painter) = shared.painter() {
+                    let content = scene::capture(host, Edge::from(w), l as i32, &painter);
+                    *shared.content.lock().unwrap() = Some(content);
+                }
             }
+            COVERED => preview::raise(host, Some(l as i32)),
             RESTORE => {
                 if !shared.dragging.load(Ordering::Acquire) {
                     scene::restore_sources();
@@ -160,13 +279,10 @@ pub(crate) fn host_message(host: H, id: u32, w: usize, l: isize) -> bool {
             }
             MOVE => {
                 shared.pending_move.store(false, Ordering::Release);
-                events::push(events::Event::SideWidth(
-                    shared.latest_x.load(Ordering::Acquire),
-                    false,
-                ));
+                events::push(Edge::from(w).event(shared.latest_x.load(Ordering::Acquire), false));
             }
             END => {
-                events::push(events::Event::SideWidth(l as i32, true));
+                events::push(Edge::from(w & 1).event(l as i32, true));
                 for ctrl in [700, 701] {
                     unsafe {
                         let ed = GetDlgItem(hwnd(host), ctrl);
@@ -177,12 +293,16 @@ pub(crate) fn host_message(host: H, id: u32, w: usize, l: isize) -> bool {
                 }
                 // App::dispatch_pending applies the final geometry before ACK.
                 unsafe {
-                    PostMessageW(hwnd(host), ACK, w, 0);
+                    PostMessageW(hwnd(host), ACK, w >> 1, 0);
                 }
             }
             ACK => {
                 if !shared.dragging.load(Ordering::Acquire) {
-                    scene::restore_sources();
+                    // Below the pictures nothing was painted.
+                    for h in scene::restore_sources() {
+                        invalidate(h);
+                    }
+                    preview::raise(host, None);
                 }
                 unsafe {
                     RedrawWindow(
@@ -232,35 +352,37 @@ pub(crate) fn artwork_changed() {
         }
     });
 }
-pub(crate) fn editor_painted(h: H) {
-    if !captured() {
+/// Bring the pictures up to date with their windows.
+pub(crate) fn update_pictures() {
+    if !pictured() {
         return;
     }
-    let Some(image) = scene::updated(h) else {
+    let Some(painter) = LINK.with_borrow(|link| link.as_ref().and_then(|s| s.painter())) else {
         return;
     };
-    LINK.with_borrow(|link| {
-        if let Some(shared) = link {
-            let mut pending = shared.images.lock().unwrap();
-            let post = pending.is_empty();
-            pending.retain(|(old, _)| *old != h);
-            pending.push((h, image));
-            drop(pending);
-            if post {
-                let grip = shared.grip.load(Ordering::Acquire);
-                if grip != 0 {
-                    unsafe {
-                        PostMessageW(hwnd(grip), PANE, 0, 0);
-                    }
-                }
-            }
-        }
+    let changed = scene::changed(&painter);
+    if changed.is_empty() {
+        return;
+    }
+    let post = LINK.with_borrow(|link| {
+        let Some(shared) = link else { return false };
+        let mut pending = shared.images.lock().unwrap();
+        let post = pending.is_empty();
+        pending.retain(|(old, _)| changed.iter().all(|(new, _)| new != old));
+        pending.extend(changed);
+        post
     });
+    if post {
+        tell_grip(PANE, 0, 0);
+    }
 }
 
 struct Grip {
     shared: Arc<Shared>,
-    edge: RefCell<visual::Edge>,
+    stage: RefCell<visual::Stage>,
+    /// The edge that is dragged, and how far it is to the right of the pointer.
+    edge: Cell<Edge>,
+    offset: Cell<i32>,
     config: Cell<Option<Layout>>,
     ready: Cell<bool>,
     epoch: Cell<usize>,
@@ -278,72 +400,72 @@ impl Grip {
         let Some(cfg) = self.config.get() else {
             return;
         };
-        let host = self.shared.host.load(Ordering::Acquire);
-        let mut result = 0;
-        if host != 0
-            && unsafe {
-                SendMessageTimeoutW(
-                    hwnd(host),
-                    BEGIN,
-                    0,
-                    cfg.side as _,
-                    SMTO_ABORTIFHUNG,
-                    250,
-                    &mut result,
-                )
-            } != 0
-        {
-            if let Some(content) = self.shared.content.lock().unwrap().take() {
-                let _ = self.edge.borrow_mut().begin_drag(
-                    cfg,
-                    content,
-                    cfg.from_pointer(self.last_raw.get()),
-                );
-            }
+        let edge = self.edge.get();
+        if !self.ask_host(BEGIN, edge as usize, cfg.side) {
+            return;
+        }
+        let Some(content) = self.shared.content.lock().unwrap().take() else {
+            return;
+        };
+        let place = cfg.with(edge, self.last_raw.get());
+        if self.stage.borrow_mut().begin_drag(cfg, content, place).is_err() {
+            return;
+        }
+        self.shared.pictured.store(true, Ordering::Release);
+        if cfg.preview.is_some() {
+            // Not before the pictures are seen: the page would cover the texts.
+            unsafe { DwmFlush() };
+            // The sidebar is among them while its own edge moves.
+            let from = if edge == Edge::Sidebar { cfg.px(frame::RAIL) } else { cfg.side };
+            self.ask_host(COVERED, 0, from);
         }
     }
-    fn paint_edge(&self, side: i32, cfg: Layout) -> bool {
+    /// Have the main thread do something now. False if it is too busy.
+    fn ask_host(&self, id: u32, w: usize, l: i32) -> bool {
+        let host = self.shared.host.load(Ordering::Acquire);
+        let mut result = 0;
+        host != 0
+            && unsafe {
+                SendMessageTimeoutW(hwnd(host), id, w, l as _, SMTO_ABORTIFHUNG, PATIENCE, &mut result)
+            } != 0
+    }
+    /// Show the edges at `place`, and tell the page how much of it they cover.
+    fn show(&self, place: Place, cfg: Layout) -> bool {
         let top = cfg.px(frame::HEAD);
-        let height = (cfg.height - cfg.px(frame::FOOT) - top).max(1);
         let thickness = cfg.px(1).max(1);
-        self.edge
-            .borrow_mut()
-            .place(
-                side - thickness,
-                top,
-                thickness,
-                height,
-                colors(cfg.light).line,
-            )
-            .is_ok()
+        let line = cfg.visible.then(|| visual::Line {
+            x: place.side - thickness,
+            y: top,
+            width: thickness,
+            height: (cfg.height - cfg.px(frame::FOOT) - top).max(1),
+            color: colors(cfg.light).line,
+        });
+        if let (Some(divider), Some(beside)) = (place.divider, cfg.preview) {
+            preview::cover_live(divider + beside.strip - beside.page);
+        }
+        self.stage.borrow_mut().show(place, line).is_ok()
     }
     fn sync(&self, h: HWND) -> bool {
         let Some(cfg) = *self.shared.layout.lock().unwrap() else {
             return true;
         };
         let old = self.config.replace(Some(cfg));
+        let too_low = cfg.height <= cfg.px(frame::HEAD + frame::FOOT);
         if self.shared.dragging.load(Ordering::Acquire)
-            && old.is_some_and(|v| {
-                (v.width, v.height, v.dpi, v.light) != (cfg.width, cfg.height, cfg.dpi, cfg.light)
-            })
+            && (too_low || old.is_some_and(|old| old.fixed() != cfg.fixed()))
         {
             unsafe {
                 ReleaseCapture();
             }
         }
-        if !cfg.visible || cfg.height <= cfg.px(frame::HEAD + frame::FOOT) {
-            if self.shared.dragging.load(Ordering::Acquire) {
-                unsafe {
-                    ReleaseCapture();
-                }
-            }
+        if self.shared.dragging.load(Ordering::Acquire) || self.awaiting.get() {
+            return self.show(cfg.with(self.edge.get(), self.last_raw.get()), cfg);
+        }
+        if !cfg.visible || too_low {
             unsafe {
                 ShowWindow(h, SW_HIDE);
             }
-            return self.edge.borrow_mut().hide().is_ok();
-        }
-        if self.shared.dragging.load(Ordering::Acquire) || self.awaiting.get() {
-            return self.paint_edge(cfg.from_pointer(self.last_raw.get()), cfg);
+            return self.stage.borrow_mut().show(cfg.place(), None).is_ok();
         }
         let pad = cfg.px(5).max(1);
         let x = cfg.side - pad;
@@ -359,7 +481,7 @@ impl Grip {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-        if !self.paint_edge(cfg.side, cfg) {
+        if !self.show(cfg.place(), cfg) {
             return false;
         }
         if !self.ready.replace(true) {
@@ -373,30 +495,67 @@ impl Grip {
         };
         self.last_raw.set(raw);
         self.shared.latest_x.store(raw, Ordering::Release);
-        if !self.shared.pending_move.swap(true, Ordering::AcqRel) && !self.shared.notify(MOVE, 0, 0)
+        if !self.shared.pending_move.swap(true, Ordering::AcqRel)
+            && !self.shared.notify(MOVE, self.edge.get() as usize, 0)
         {
             self.shared.pending_move.store(false, Ordering::Release);
         }
-        self.paint_edge(cfg.from_pointer(raw), cfg)
+        self.show(cfg.with(self.edge.get(), raw), cfg)
+    }
+    /// Take the mouse. `offset` is how far the edge is to the right of the pointer.
+    fn begin(&self, h: HWND, edge: Edge, offset: i32) {
+        let Some(cfg) = self.config.get() else { return };
+        let start = match edge {
+            Edge::Sidebar => Some(cfg.side),
+            Edge::Divider => cfg.preview.map(|p| p.divider),
+        };
+        let Some(start) = start else { return };
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.awaiting.set(false);
+        self.edge.set(edge);
+        self.offset.set(offset);
+        self.last_raw.set(start);
+        unsafe {
+            if !cfg.visible {
+                // Without the sidebar the grip is hidden, and a hidden window cannot hold the mouse.
+                self.origin.set(0);
+                SetWindowPos(h, HWND_TOP, 0, cfg.px(frame::HEAD), 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            SetCapture(h);
+            self.shared.dragging.store(GetCapture() == h, Ordering::Release);
+        }
+        self.prepare_scene();
+    }
+    /// The button came up with the edge at `x`.
+    fn end(&self, x: i32) {
+        if let Some(cfg) = self.config.get() {
+            self.show(cfg.with(self.edge.get(), x), cfg);
+        }
+        self.finish(x);
+        unsafe {
+            ReleaseCapture();
+        }
     }
     fn finish(&self, x: i32) {
         if self.shared.dragging.swap(false, Ordering::AcqRel) {
             self.last_raw.set(x);
             self.awaiting.set(true);
             self.shared.latest_x.store(x, Ordering::Release);
-            self.shared.notify(END, self.epoch.get(), x as _);
+            self.shared.notify(END, self.epoch.get() << 1 | self.edge.get() as usize, x as _);
         }
     }
 }
 
 fn run(host: H, shared: Arc<Shared>) {
     unsafe {
+        // It does next to nothing, but at every refresh, also while other programs keep the computer busy.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let co = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as _);
         if co < 0 {
             return;
         }
         let run = || {
-            let Ok(edge) = visual::Edge::new(host) else {
+            let Ok(stage) = visual::Stage::new(host) else {
                 return;
             };
             if shared.host.load(Ordering::Acquire) == 0
@@ -404,9 +563,12 @@ fn run(host: H, shared: Arc<Shared>) {
             {
                 return;
             }
+            *shared.painter.lock().unwrap() = Some(stage.painter.clone());
             let grip = Grip {
                 shared: Arc::clone(&shared),
-                edge: RefCell::new(edge),
+                stage: RefCell::new(stage),
+                edge: Cell::new(Edge::Sidebar),
+                offset: Cell::new(0),
                 config: Cell::new(None),
                 ready: Cell::new(false),
                 epoch: Cell::new(0),
@@ -471,7 +633,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         let Some(grip) = ptr.as_ref() else {
             return DefWindowProcW(h, m, w, l);
         };
-        let raw = || grip.origin.get() + l as i16 as i32;
+        let dragging = grip.shared.dragging.load(Ordering::Acquire);
+        let pointer = || grip.origin.get() + l as i16 as i32;
         match m {
             ART => {
                 grip.shared.pending_art.store(false, Ordering::Release);
@@ -479,11 +642,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             }
             PANE => {
                 let pending = std::mem::take(&mut *grip.shared.images.lock().unwrap());
-                for (pane, pixels) in pending {
-                    if grip.edge.borrow().update_pane(pane, &pixels).is_err() {
-                        DestroyWindow(h);
-                        break;
-                    }
+                if grip.stage.borrow().update(pending).is_err() {
+                    DestroyWindow(h);
                 }
             }
             SYNC => {
@@ -492,8 +652,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 }
             }
             ACK => {
-                if grip.epoch.get() == w {
-                    let _ = grip.edge.borrow_mut().end_drag();
+                if grip.epoch.get() & (usize::MAX >> 1) == w {
+                    if grip.shared.pictured.load(Ordering::Acquire) {
+                        // The page is drawn in another process, and leaves the room
+                        // of the texts a little later than its window. Until then
+                        // the pictures stay.
+                        DwmFlush();
+                        DwmFlush();
+                    }
+                    let _ = grip.stage.borrow_mut().end_drag();
+                    grip.shared.pictured.store(false, Ordering::Release);
                     grip.shared.notify(RESTORE, 0, 0);
                     grip.awaiting.set(false);
                     if !grip.sync(h) {
@@ -506,28 +674,22 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 return 1;
             }
             WM_LBUTTONDOWN => {
-                grip.epoch.set(grip.epoch.get().wrapping_add(1));
-                grip.awaiting.set(false);
-                grip.last_raw
-                    .set(grip.config.get().map_or(raw(), |c| c.side));
-                SetCapture(h);
-                grip.shared
-                    .dragging
-                    .store(GetCapture() == h, Ordering::Release);
-                grip.prepare_scene();
+                let side = grip.config.get().map_or(0, |c| c.side);
+                grip.begin(h, Edge::Sidebar, side - pointer());
             }
-            WM_MOUSEMOVE if grip.shared.dragging.load(Ordering::Acquire) => {
-                if !grip.movement(raw()) {
+            TAKE => grip.begin(h, Edge::Divider, l as i32),
+            // The button came up where nobody was told.
+            WM_MOUSEMOVE if dragging && w & LEFT_BUTTON == 0 => grip.end(grip.last_raw.get()),
+            WM_MOUSEMOVE | CARRY if dragging => {
+                // `CARRY` comes with the main window's own coordinates.
+                let at = if m == CARRY { l as i32 } else { pointer() };
+                if !grip.movement(at + grip.offset.get()) {
                     DestroyWindow(h);
                 }
             }
-            WM_LBUTTONUP if grip.shared.dragging.load(Ordering::Acquire) => {
-                let x = raw();
-                if let Some(cfg) = grip.config.get() {
-                    grip.paint_edge(cfg.from_pointer(x), cfg);
-                }
-                grip.finish(x);
-                ReleaseCapture();
+            WM_LBUTTONUP | DROP if dragging => {
+                let at = if m == DROP { l as i32 } else { pointer() };
+                grip.end(at + grip.offset.get());
             }
             WM_CAPTURECHANGED => grip.finish(grip.last_raw.get()),
             WM_CANCELMODE => {

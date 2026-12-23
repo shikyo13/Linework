@@ -23,6 +23,8 @@ button,select,input{font:inherit;color:inherit}
 #notice{margin:0;padding:7px 16px;color:var(--muted);border-bottom:1px solid var(--edge);font-size:12px}
 #stage{position:relative;flex:1;min-height:0;display:flex}
 iframe{display:block;flex:1;min-width:0;width:100%;height:100%;border:0;background:var(--bg)}
+/* An HTML page that sets no colors of its own gets the browser's. */
+iframe.own{background:Canvas}
 #show-edit{position:absolute;z-index:4;left:50%;bottom:12px;transform:translateX(-50%);height:26px;padding:0 12px;border:1px solid var(--accent);border-radius:13px;background:var(--raise);color:var(--accent);font-size:12px;font-weight:600;white-space:nowrap;box-shadow:0 4px 14px var(--shade);cursor:pointer}
 #show-edit.above{top:10px;bottom:auto}
 #cue-panel fieldset.col{flex-direction:column;flex-wrap:nowrap;gap:2px}
@@ -62,7 +64,7 @@ iframe{display:block;flex:1;min-width:0;width:100%;height:100%;border:0;backgrou
 <template id="reading"><style>
 :root{color-scheme:dark;--paper:#18191f;--text:#e3e0eb;--soft:#b2acbe;--accent:#d4bafa;--edge:#3a3844;--block:#222229;--warm:#f5b454;--gone:#ff8fa6}
 :root.light{color-scheme:light;--paper:#fcfbfe;--text:#2b2832;--soft:#696474;--accent:#694796;--edge:#dedbe5;--block:#f2f0f6;--warm:#b45f06;--gone:#b63557}
-*{box-sizing:border-box}html,body{margin:0;min-height:100%;background:var(--paper);color:var(--text);overflow-anchor:none}
+*{box-sizing:border-box}html,body{margin:0;min-height:100%;background:var(--paper);color:var(--text)}
 body{font:15px/1.62 "Segoe UI",system-ui,sans-serif;overflow-wrap:break-word}
 article{max-width:78ch;--side:clamp(16px,4vw,44px);padding:16px var(--side) var(--side);margin:0 auto}
 article>:first-child{margin-top:0}h1,h2,h3,h4,h5,h6{font-weight:625;line-height:1.23;letter-spacing:-.015em;margin:1.15em 0 .45em}
@@ -89,7 +91,7 @@ input[type=checkbox]{accent-color:var(--accent)}.diagram{display:block;width:100
 ::highlight(lw-sel){background-color:color-mix(in srgb,var(--accent) 27%,transparent)}
 input[type=checkbox]:enabled{cursor:pointer}
 @media (forced-colors:active){.lw-spot{background:transparent!important;box-shadow:none!important;outline:2px solid Highlight;outline-offset:1px}.lw-pool{display:none}.lw-bar{background:Highlight}}
-</style></template>
+</style><style>html,body{overflow-anchor:none}</style></template>
 <main id="stage"><iframe id="sheet" title="Rendered document" sandbox="allow-same-origin" srcdoc="<!doctype html><html><head><meta charset=utf-8></head><body><article></article></body></html>"></iframe>
 <button id="show-edit" type="button" hidden></button>
 <div id="peek" role="tooltip" aria-hidden="true"></div></main>

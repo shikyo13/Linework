@@ -489,7 +489,6 @@ impl App {
         } else {
             scale(frame::RAIL)
         };
-        crate::sidebar_grip::layout(self.h, self.prefs.sidebar, sx, self.prefs.light);
         let y = scale(frame::HEAD + frame::TABS);
         // The bar about zero bytes, when the part of the file shown holds a long run of them.
         let below_bars = y + if self.zeros_caption().is_some() { scale(frame::ZERO_BAR) } else { 0 };
@@ -553,6 +552,7 @@ impl App {
         let format = self.preview_kind();
         let preview_width = self.document_preview.layout(self.h, &mut layout, w, sx, below_bars, bottom,
             self.prefs.document_preview && format.is_some(), self.prefs.light, self.prefs.preview_width);
+        crate::edge_drag::layout(h, self.prefs.sidebar, sx, self.prefs.light, below_bars > y, crate::preview::beside());
         let source_right = w - preview_width;
         let map_width = self.map_layout(&mut layout, source_right, sx, area, bottom);
         let right = source_right - map_width;
@@ -803,11 +803,11 @@ impl App {
         let (tab_state_changed, frame_changed, preview_changed) = frame::FRAME.with_borrow(|old|
             (old.tabs != f.tabs || old.active != f.active, old != &f, old.document_preview != f.document_preview));
         if frame_changed {
-            let content_changed=crate::sidebar_grip::captured() && frame::FRAME.with_borrow(|old| {
+            let content_changed=crate::edge_drag::captured() && frame::FRAME.with_borrow(|old| {
                 let mut old=old.clone();old.sidebar_width=f.sidebar_width;old!=f
             });
             frame::FRAME.replace(f);
-            if content_changed {crate::sidebar_grip::artwork_changed();}
+            if content_changed {crate::edge_drag::artwork_changed();}
         }
         if preview_changed { self.layout_children(WindowLayout::new(self.h)); }
         self.document_preview.mark_update();
@@ -861,7 +861,7 @@ impl App {
         list_set(self.list, self.rows.iter().map(|r| r.label.as_str()),
             idx.filter(|i| *i < self.rows.len()));
         self.layout();
-        crate::sidebar_grip::artwork_changed();
+        crate::edge_drag::artwork_changed();
     }
     pub fn rebuild_side(&mut self) {
         if self.side != 0 {
@@ -1029,14 +1029,15 @@ impl App {
             }
             Event::MapJump(f) => self.map_jump(f),
             Event::PreviewWidth(x, done) => {
-                let scale = dpi(self.h);
-                let width = (((client(self.h).0 - x) * 96 + scale / 2) / scale).max(1);
+                let width = crate::preview::width_from(dpi(self.h), client(self.h).0, x);
                 let before = std::mem::replace(&mut self.prefs.preview_width, width);
                 if before != width {
                     self.resize_client();
-                    crate::divider::paint_step(self.h);
-                    // To the right, the preview has waited before the divider moved.
-                    if width > before && !done { crate::divider::wait_for_picture(); }
+                    if !crate::edge_drag::pictured() {
+                        crate::divider::paint_step(self.h);
+                        // To the right, the preview has waited before the divider moved.
+                        if width > before && !done { crate::divider::wait_for_picture(); }
+                    }
                 }
                 if done { self.save_prefs(); }
             }

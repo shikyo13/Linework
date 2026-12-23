@@ -24,7 +24,7 @@ mod project_ui;
 mod preview;
 mod sci;
 mod selection;
-mod sidebar_grip;
+mod edge_drag;
 mod snippet_ui;
 mod sort_spec;
 mod reread;
@@ -74,7 +74,7 @@ fn run() -> Result<(), String> {
             return Err(std::io::Error::last_os_error().to_string());
         }
         let mut app = App::new(h)?;
-        sidebar_grip::start(h);
+        edge_drag::start(h);
         glide::start(h);
         npp::initialize(&mut app);
         // As the launcher asked (Explorer and shortcuts ask for a normal, active window);
