@@ -175,6 +175,18 @@
     return out;
   }
 
+  /** Where the first block from `el` on that comes again in `out`, just once, is on the page now. */
+  function comesAgain(el, stop, out) {
+    let tries = 40;
+    for (let n = el; n && n !== stop && tries; n = n.nextSibling) {
+      if (n.nodeType !== Node.ELEMENT_NODE) continue;
+      tries--;
+      const equal = [...out.children].filter((c) => c.isEqualNode(n));
+      if (equal.length === 1) return {el: equal[0], edge: "top", at: n.getBoundingClientRect().top};
+    }
+    return null;
+  }
+
   /** Replace only what changed and keep the reader's place on the page. */
   function patch(root, out, same, win) {
     if (!same) {
@@ -200,7 +212,8 @@
       out.lastChild.remove();
     }
     // The reader's place is the first block still on screen. If that block is
-    // the one being replaced, hold the bottom edge of the block before it.
+    // the one being replaced, hold the bottom edge of the block before it. With
+    // changes above it too, hold the place of the same text among the new blocks.
     let hold = null;
     if (y > 0) {
       const kids = root.children;
@@ -212,12 +225,13 @@
       let el = kids[lo] || null, edge = "top";
       for (let n = first; el && n && n !== after; n = n.nextSibling) {
         if (n !== el) continue;
+        if (el !== first) hold = comesAgain(el, after, out);
         el = first.previousSibling;
         while (el && el.nodeType !== Node.ELEMENT_NODE) el = el.previousSibling;
         edge = "bottom";
         break;
       }
-      if (el) hold = {el, edge, at: el.getBoundingClientRect()[edge]};
+      if (el && !hold) hold = {el, edge, at: el.getBoundingClientRect()[edge]};
     }
     while (first && first !== after) {
       const next = first.nextSibling;
