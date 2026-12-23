@@ -7,6 +7,7 @@ use crate::{
     state::{self, FileState, Prefs, Step},
     win::*,
 };
+use crate::reread::Reread;
 use linework_editor::{CaretStyle, Editor, Theme, detect_language, sci as sn};
 use linework_project::{ApplyReport, BuildReport, Diagnostic, Index, SearchReport, ToolResult};
 use linework_storage::{Document, SearchOptions};
@@ -115,6 +116,16 @@ impl TabView {
             selections,
         }
     }
+    /// The same view of a buffer whose file was read again as revision `revision`.
+    fn carry(&mut self, revision: u64, new: &Reread) {
+        self.revision = revision;
+        self.caret = new.position(self.caret);
+        if !self.binding.large {
+            self.top_line = new.line(self.top_line as u64) as usize;
+        }
+        // They name places in the text as it was.
+        self.selections.clear();
+    }
     fn restore(&self, editor: &Editor, pane: usize) {
         let binding = events::binding(pane);
         if binding.large != self.binding.large || binding.base != self.binding.base { return; }
@@ -155,6 +166,7 @@ pub struct Buffer {
     pending_edits: Vec<(u64, u64, Vec<u8>)>,
     pub recovered_rev: Option<u64>,
     pub forced_dirty: bool,
+    on_disk: disk_changes::OnDisk,
 }
 impl Buffer {
     fn move_marks(&mut self, pos: u64, del: u64, add: u64) {
@@ -198,7 +210,10 @@ pub enum Worker {
     PrepareProgress(u64, u64, u64),
     Follow(u64, u64, io::Result<Option<Document>>),
     Directory(u64, PathBuf, io::Result<Vec<Row>>),
-    DiskChanged(Vec<(u64, u64)>),
+    /// How the files of some buffers look on disk.
+    OnDisk(Vec<(u64, linework_storage::DiskState)>),
+    /// A buffer's file, read again: the buffer, its revision then, and whether the user asked for it.
+    Reread(u64, u64, bool, Result<crate::reread::Reread, String>),
     Compared(u64, Result<crate::compare::Comparison, String>),
     Global(global_edit::Reply),
     CursorEdit(global_edit::EditReply),
@@ -334,6 +349,7 @@ pub struct App {
     changed_at: Instant,
     spell_at: Instant,
     tail_at: Instant,
+    disk_checks: disk_changes::Checks,
     auto_at: Instant,
     saved_state: bool,
     checkpoint_running: bool,
@@ -511,6 +527,7 @@ impl App {
             changed_at: now,
             spell_at: now,
             tail_at: now,
+            disk_checks: Default::default(),
             auto_at: now,
             saved_state: true,
             checkpoint_running: false,
@@ -785,6 +802,7 @@ impl App {
             pending_edits: vec![],
             recovered_rev: None,
             forced_dirty: dirty,
+            on_disk: Default::default(),
         });
         if let Some(p) = path {
             self.prefs
@@ -1124,19 +1142,7 @@ impl App {
             .doc
             .read(0, b.doc.len() as usize)
             .map_err(|e| e.to_string())?;
-        let mut head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-        while head > 0 && new.get(head).is_some_and(|x| x & 0xc0 == 0x80) {
-            head -= 1;
-        }
-        let mut tail = old[head..]
-            .iter()
-            .rev()
-            .zip(new[head..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        while tail > 0 && new.get(new.len() - tail).is_some_and(|x| x & 0xc0 == 0x80) {
-            tail -= 1;
-        }
+        let (head, tail) = crate::reread::same_ends(&old, &new);
         if head + tail < old.len() || head + tail < new.len() {
             b.doc
                 .replace(
@@ -1373,6 +1379,8 @@ mod bulk;
 use bulk::BulkView;
 #[path = "checkpoint.rs"]
 mod checkpoint;
+#[path = "disk_changes.rs"]
+mod disk_changes;
 #[path = "edit_cues.rs"]
 mod edit_cues;
 pub(crate) use edit_cues::LANDING_TIMER;

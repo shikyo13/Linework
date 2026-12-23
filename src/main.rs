@@ -25,6 +25,7 @@ mod selection;
 mod sidebar_grip;
 mod snippet_ui;
 mod sort_spec;
+mod reread;
 mod result_order;
 mod state;
 mod sublime;
