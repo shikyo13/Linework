@@ -446,8 +446,10 @@ fn search_disk(
         memory: RESULT_MEMORY.saturating_sub(memory.load(Ordering::Relaxed)),
     };
     let ended = || cancel.load(Ordering::Relaxed) || full.load(Ordering::Relaxed);
-    let one = |path: PathBuf, searched: Option<(Stamp, Vec<PieceFound>)>| -> Option<FileResult> {
-        if ended() || skip.contains(&path_key(&path)) {
+    let one = |path: PathBuf, searched: Option<large::SearchedFile>| -> Option<FileResult> {
+        // What was found before the search was cancelled is still reported.
+        let over = if searched.is_some() { full.load(Ordering::Relaxed) } else { ended() };
+        if over || skip.contains(&path_key(&path)) {
             return None;
         }
         let file = search_file(job, path, clean, allowance(), cancel, searched);
@@ -510,7 +512,7 @@ fn search_disk(
                 let lists = linework_search::crew::run(threads, |_| {
                     let mut done = Vec::new();
                     while let Some((file, found)) = next() {
-                        done.extend(one(file.path, found.map(|found| (file.stamp, found))));
+                        done.extend(one(file.path, found));
                     }
                     done
                 });
@@ -529,27 +531,29 @@ fn search_disk(
 /// Searches one file on disk as the editor reads it: its encoding found from
 /// its first bytes, Windows 1252 when it turns out not to be UTF-8, and a check
 /// that it did not change while it was read. A file already searched in pieces
-/// comes with its state from before that and what they gave.
+/// comes with what they gave.
 fn search_file(
     job: &Job,
     path: PathBuf,
     clean: &HashMap<String, u64>,
     allowance: Allowance,
     cancel: &AtomicBool,
-    searched: Option<(Stamp, Vec<PieceFound>)>,
+    searched: Option<large::SearchedFile>,
 ) -> FileResult {
     let mut out = FileResult { path: path.clone(), ..FileResult::default() };
     let result = (|| -> Result<(), String> {
-        let (stamp, pieces) = match searched {
-            Some((stamp, pieces)) => (stamp, Some(pieces)),
-            None => (fs::metadata(&path).map_err(|e| e.to_string())?.into(), None),
+        let state = || fs::metadata(&path).map(Stamp::from).map_err(|e| e.to_string());
+        let (stamp, mut after, pieces) = match searched {
+            Some(searched) => (searched.stamp, searched.after, searched.pieces),
+            None => (state()?, None, Vec::new()),
         };
         let mut file = FileScan::new(job, &path, allowance, cancel);
-        file.add_pieces(pieces.unwrap_or_default());
+        file.add_pieces(pieces);
         // The rest of the file, which is all of it when it was not searched in pieces.
         let from = file.position.offset;
         out.scanned = from > 0;
         if from == 0 || from < stamp.len && !file.truncated {
+            after = None;
             let opened = if from == 0 {
                 text::open_text(&path)
             } else {
@@ -578,8 +582,7 @@ fn search_file(
         out.truncated = file.truncated;
         out.memory = file.memory;
         if let Some(group) = file.finish(None, 0) {
-            let now: Stamp = fs::metadata(&path).map_err(|e| e.to_string())?.into();
-            if stamp != now {
+            if stamp != after.map_or_else(state, Ok)? {
                 return Err("changed during search".into());
             }
             out.source = Some(if let Some(v) = clean.get(&path_key(&path)) {
@@ -756,7 +759,10 @@ impl<'j> FileScan<'j> {
             self.matched_lines += piece.matched_lines;
             self.memory += piece.memory;
             self.position = piece.end;
-            self.truncated = full;
+            if full {
+                self.truncated = true;
+                break;
+            }
         }
     }
 

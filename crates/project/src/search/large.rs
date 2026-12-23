@@ -10,15 +10,23 @@ use std::sync::atomic::AtomicUsize;
 /// A file whose text is its bytes, as far as its start tells.
 pub(super) struct LargeFile {
     pub path: PathBuf,
-    /// Its state before it was read.
+    size: u64,
+}
+
+/// What searching a file in pieces gave.
+pub(super) struct SearchedFile {
+    pub pieces: Vec<PieceFound>,
+    /// The state of the file before it was read.
     pub stamp: Stamp,
+    /// Its state right after all of it was read; None when not all was.
+    pub after: Option<Stamp>,
 }
 
 impl LargeFile {
     /// None for a file that is not UTF-8 text without a mark, or cannot be opened.
     pub fn at(path: &Path) -> Option<Self> {
-        let stamp = fs::metadata(path).ok()?.into();
-        matches!(text::open_text(path), Ok((_, Encoding::Utf8, 0))).then(|| Self { path: path.to_owned(), stamp })
+        let size = fs::metadata(path).ok()?.len();
+        matches!(text::open_text(path), Ok((_, Encoding::Utf8, 0))).then(|| Self { path: path.to_owned(), size })
     }
 }
 
@@ -71,11 +79,12 @@ fn at_line(offset: u64, line: u64) -> Position {
 }
 
 /// Searches `files` in pieces and returns what each gave, in their order: None
-/// for one that could not be read or is not UTF-8 text after all.
-pub(super) fn search(job: &Job, files: &[LargeFile], allowance: Allowance, cancel: &AtomicBool) -> Vec<Option<Vec<PieceFound>>> {
-    let places: Vec<_> = files.iter().map(|file| (file.path.clone(), file.stamp.len)).collect();
+/// for one that was not begun, could not be read or is not UTF-8 text after all.
+pub(super) fn search(job: &Job, files: &[LargeFile], allowance: Allowance, cancel: &AtomicBool) -> Vec<Option<SearchedFile>> {
+    let places: Vec<_> = files.iter().map(|file| (file.path.clone(), file.size)).collect();
     let threads = job.settings.threads.unwrap_or_else(linework_search::crew::working_threads);
     let search = LargeSearch { job, files, allowance, cancel, hits: AtomicUsize::new(0), memory: AtomicUsize::new(0) };
     let searched = pieces::search(&places, threads, cancel, &search);
-    searched.into_iter().map(|file| file.map(|file| file.found)).collect()
+    let given = |file: pieces::Searched<_, _>| Some(SearchedFile { stamp: file.begun?.into(), after: file.done.map(Stamp::from), pieces: file.found });
+    searched.into_iter().map(|file| file.and_then(given)).collect()
 }
