@@ -48,6 +48,31 @@ fn lines_are_numbered_through_the_pieces() {
 }
 
 #[test]
+fn several_large_files_each_keep_their_own_lines() {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    const LONE_SURROGATE: u16 = 0xD800;
+    let folder = Folder::new("pieces-several");
+    // The second starts with ten more lines, one of them a match.
+    let (text, needles) = text();
+    let more = [b"needle\n".as_slice(), &b"\n".repeat(9), &text].concat();
+    let moved = needles.iter().map(|needle| {
+        let mut parts = needle.split(':').map(|part| part.parse::<usize>());
+        let (Some(Ok(line)), Some(Ok(offset))) = (parts.next(), parts.next()) else { panic!("{needle}") };
+        format!("b.txt:{}:{}:needle", line + 10, offset + more.len() - text.len())
+    });
+    let wanted: Vec<_> = needles.iter().map(|needle| format!("a.txt:{needle}")).chain(["b.txt:1:0:needle".to_owned()]).chain(moved).collect();
+    std::fs::write(folder.0.join("a.txt"), &text).unwrap();
+    std::fs::write(folder.0.join("b.txt"), &more).unwrap();
+    assert_eq!(search(&folder, &["-n", "-b", "-o", "needle"]), (Some(0), wanted));
+    // A name that is not valid Unicode can only be printed changed, but the file is searched.
+    let name = OsString::from_wide(&[u16::from(b'c'), LONE_SURROGATE]);
+    std::fs::write(folder.0.join(name), &text).unwrap();
+    let (code, counts) = search(&folder, &["-c", "needle"]);
+    assert_eq!((code, counts.len()), (Some(0), 3), "{counts:?}");
+    assert!(counts[2].ends_with(&format!(":{}", needles.len())), "{counts:?}");
+}
+
+#[test]
 fn a_zero_byte_ends_the_search_of_every_later_piece() {
     let folder = Folder::new("pieces-zero");
     let (mut text, mut needles) = text();

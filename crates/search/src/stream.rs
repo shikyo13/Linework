@@ -5,7 +5,8 @@
 //! searches a folder to its end instead and gathers what is printed.
 use crate::{
     crew,
-    read::{self, Reached, Reader, Turns},
+    read::{self, Reached, Reader},
+    turns::Turns,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -69,15 +70,18 @@ pub struct Totals {
 
 /// Reads `files` on several threads and calls `visit` with each file's number
 /// and bytes on the thread that read it. Files are started in the order of the
-/// list and may finish in any order.
+/// list and may finish in any order. A visit must not wait for that of another
+/// file: only so many files over 16 MiB are in memory at once, and the one it
+/// waits for may be waiting for this one to go.
 ///
 /// Once `stop` is set no further file is started and one being read is given up
-/// without a visit; the call returns when the visits under way have ended.
+/// without a visit. A thread that has just looked at `stop` may still begin one
+/// visit. The call returns when the visits under way have ended.
 pub fn stream(files: &dyn Files, options: Options, stop: &AtomicBool, progress: &Progress, visit: &(dyn Fn(usize, Read<'_>) + Sync)) -> Totals {
     let Options { threads, whole, leave_large } = options;
     let count = files.len();
     let threads = if threads == 0 { crew::reading_threads() } else { threads };
-    let reader = Reader { whole, sizes_fresh: false, leave_large, stop, bytes: &progress.bytes, turns: Turns::default() };
+    let reader = Reader { whole, sizes_fresh: false, leave_large, stop, bytes: &progress.bytes, turns: Turns::new(options.threads) };
     let next = AtomicUsize::new(0);
     let parts = crew::run(threads.min(count), |member| {
         let mut totals = Totals::default();
@@ -92,6 +96,9 @@ pub fn stream(files: &dyn Files, options: Options, stop: &AtomicBool, progress: 
             let size = files.path(i, &mut path);
             path.push(0);
             let reached = reader.file(&path, size, &mut content);
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             let read = match &reached {
                 Ok(Reached::End { .. }) => Read::Bytes { bytes: &content, complete: true },
                 Ok(Reached::Head) => Read::Bytes { bytes: &content, complete: false },
@@ -208,7 +215,7 @@ mod tests {
 
     #[test]
     fn large_files_that_look_like_text_are_left_to_the_caller_when_asked() {
-        const LARGE: usize = read::LARGE as usize;
+        const LARGE: usize = crate::turns::LARGE as usize;
         let folders = Folders::new("large");
         let text = vec![b'a'; LARGE + 1];
         let mut binary = text.clone();
@@ -219,10 +226,14 @@ mod tests {
             (folders.write(0, "binary", &binary), binary.len() as u64),
             (folders.write(1, "at the limit", &text[..LARGE]), LARGE as u64),
             (folders.write(0, "shrunk", b"short"), text.len() as u64),
+            (folders.write(1, "shrunk to more than a head", &text[..100_000]), text.len() as u64),
+            (folders.write(0, "said to be larger than memory", &text[..100_000]), 1 << 50),
+            (folders.write(1, "said to be as large as can be", b"short"), u64::MAX),
+            (folders.write(0, "binary grown", &binary), 10),
         ];
         let (listed, progress) = (Listed(listed.to_vec()), Progress::default());
         for leave_large in [false, true] {
-            let got = Mutex::new([None; 5]);
+            let got = Mutex::new([None; 9]);
             let totals = stream(&listed, Options { leave_large, ..Options::default() }, &AtomicBool::new(false), &progress, &|i, read| {
                 got.lock().unwrap()[i] = Some(match read {
                     Read::Bytes { bytes, complete } => (bytes.len(), complete),
@@ -233,10 +244,11 @@ mod tests {
             let left = if leave_large { (0, false) } else { (LARGE + 1, true) };
             let head = got.lock().unwrap()[2].unwrap().0;
             assert!(head < LARGE);
-            assert_eq!(got.into_inner().unwrap(), [left, left, (head, false), (LARGE, true), (5, true)].map(Some));
-            assert_eq!(totals, Totals { files: 5, failed: 0 });
+            let part = (100_000, true);
+            assert_eq!(got.into_inner().unwrap(), [left, left, (head, false), (LARGE, true), (5, true), part, part, (5, true), (head, false)].map(Some));
+            assert_eq!(totals, Totals { files: 9, failed: 0 });
         }
-        assert_eq!(progress.files.into_inner(), 10);
+        assert_eq!(progress.files.into_inner(), 18);
     }
 
     #[test]

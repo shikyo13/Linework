@@ -1,16 +1,19 @@
 //! Search every file under a folder and report the matching lines.
 //!
-//! This is the plain design: walk, open each file, read it whole, search it.
-//! It defines what the right answer is for the designs that avoid the opens.
+//! Walk, open each file, read it whole, search it. The large files can be left
+//! to the caller, which may search them in pieces (`pieces`).
 //! The byte search and the pattern engine are still the `memchr` and `regex`
 //! crates here; the walk and the ignore rules are this crate's own.
 use crate::account::{self, Step};
 use crate::crew;
 use crate::input::has_mark;
-use crate::read::{self, Reached, Reader, Turns};
+use crate::read::{self, Reached, Reader};
+use crate::turns::Turns;
 use crate::walk::{self, Found};
 use std::{
-    path::Path,
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY;
@@ -40,6 +43,8 @@ pub struct Gathered {
 pub struct Large {
     /// Relative to the walk's root, with `/` between names.
     pub path: String,
+    /// The same file, absolute and to be opened by, also when its name is not valid Unicode.
+    pub place: PathBuf,
     pub size: u64,
     /// Its modified, accessed and created times.
     pub times: (u64, u64, u64),
@@ -209,13 +214,15 @@ pub type Visit<'a> = dyn Fn(&FileRead, &mut Vec<u8>) -> Outcome + Sync + 'a;
 /// on the reading thread. With `whole`, a file whose head holds a zero byte
 /// is read to its end too (binary files are then searched, not passed over).
 pub fn files(root: &Path, options: walk::Options, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
-    walked(root, options, &reader(whole), visit)
+    let reader = reader(whole, options.threads);
+    walked(root, options, &reader, visit)
 }
 
 /// `files`, except that a file over 16 MiB that is text by its head is not
 /// read on but listed in `Gathered::large`, for the caller to search in pieces.
 pub fn files_but_large(root: &Path, options: walk::Options, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
-    walked(root, options, &Reader { leave_large: true, ..reader(whole) }, visit)
+    let reader = Reader { leave_large: true, ..reader(whole, options.threads) };
+    walked(root, options, &reader, visit)
 }
 
 fn walked(root: &Path, options: walk::Options, reader: &Reader, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
@@ -225,44 +232,47 @@ fn walked(root: &Path, options: walk::Options, reader: &Reader, visit: &Visit<'_
 
 /// `files` for a given list of files under `root` (paths relative to it, with their sizes); 0 threads for as many as suit it.
 pub fn files_listed(root: &Path, list: &[(String, u64)], threads: usize, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
-    listed(root, list, |(path, size)| (path, *size, (0, 0, 0)), threads, whole, visit)
-}
-
-/// Reads whole the files that `files_but_large` left, as `files` would have.
-pub fn files_left(root: &Path, list: &[Large], threads: usize, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
-    listed(root, list, |file| (&file.path, file.size, file.times), threads, whole, visit)
-}
-
-/// Reads each file of a list, of which `known` tells the path, the size and the times.
-fn listed<T: Sync>(
-    root: &Path, list: &[T], known: impl Fn(&T) -> (&str, u64, (u64, u64, u64)) + Sync, threads: usize, whole: bool, visit: &Visit<'_>,
-) -> std::io::Result<Vec<Gathered>> {
-    use std::os::windows::ffi::OsStrExt;
     let base: Vec<u16> = std::path::absolute(root)?.as_os_str().encode_wide().collect();
-    let (next, reader) = (AtomicUsize::new(0), reader(whole));
-    let threads = if threads == 0 { crew::reading_threads() } else { threads };
-    Ok(crew::run(threads.min(list.len()), |member| {
-        let mut scratch = Scratch::default();
-        let mut wide = Vec::new();
-        loop {
-            let Some(file) = list.get(next.fetch_add(1, Ordering::Relaxed)) else { return scratch.0 };
-            let (path, size, (modified, accessed, created)) = known(file);
-            member.found_work();
-            wide.clear();
-            wide.extend_from_slice(&base);
-            wide.push(u16::from(b'\\'));
-            wide.extend(path.encode_utf16().map(|unit| if unit == u16::from(b'/') { u16::from(b'\\') } else { unit }));
-            let found = Found { path, wide: &wide, size, modified, accessed, created };
-            visit_one(&mut scratch, &found, &reader, visit);
-        }
+    Ok(listed(list, threads, whole, visit, |(path, size), wide, visit| {
+        wide.extend_from_slice(&base);
+        wide.push(u16::from(b'\\'));
+        wide.extend(path.encode_utf16().map(|unit| if unit == u16::from(b'/') { u16::from(b'\\') } else { unit }));
+        visit(&Found { path, wide, size: *size, modified: 0, accessed: 0, created: 0 });
     }))
 }
 
+/// Reads whole the files that `files_but_large` left, as `files` would have.
+pub fn files_left(list: &[Large], threads: usize, whole: bool, visit: &Visit<'_>) -> Vec<Gathered> {
+    listed(list, threads, whole, visit, |file, wide, visit| {
+        wide.extend(file.place.as_os_str().encode_wide());
+        let (modified, accessed, created) = file.times;
+        visit(&Found { path: &file.path, wide, size: file.size, modified, accessed, created });
+    })
+}
+
+/// Reads each file of a list. `find` names one, with room to write its path in, and passes it on.
+fn listed<T: Sync>(list: &[T], threads: usize, whole: bool, visit: &Visit<'_>, find: impl Fn(&T, &mut Vec<u16>, &mut dyn FnMut(&Found)) + Sync) -> Vec<Gathered> {
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let (next, reader) = (AtomicUsize::new(0), reader(whole, threads));
+    let threads = if threads == 0 { crew::reading_threads() } else { threads };
+    crew::run(threads.min(list.len()), |member| {
+        let mut scratch = Scratch::default();
+        let mut wide = Vec::new();
+        while let Some(file) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
+            member.found_work();
+            wide.clear();
+            find(file, &mut wide, &mut |found| visit_one(&mut scratch, found, &reader, visit));
+        }
+        scratch.0
+    })
+}
 /// Reads for a search of a folder, which runs to its end: nothing stops it, and nobody watches how far it is.
-fn reader(whole: bool) -> Reader<'static> {
+fn reader(whole: bool, threads: usize) -> Reader<'static> {
     static NEVER: AtomicBool = AtomicBool::new(false);
     static UNWATCHED: AtomicU64 = AtomicU64::new(0);
-    Reader { whole, sizes_fresh: true, leave_large: false, stop: &NEVER, bytes: &UNWATCHED, turns: Turns::default() }
+    Reader { whole, sizes_fresh: true, leave_large: false, stop: &NEVER, bytes: &UNWATCHED, turns: Turns::new(threads) }
 }
 
 fn visit_one((gathered, wide): &mut Scratch, found: &Found, reader: &Reader, visit: &Visit<'_>) {
@@ -275,7 +285,8 @@ fn visit_one((gathered, wide): &mut Scratch, found: &Found, reader: &Reader, vis
     assert!(!matches!(reached, Err(ERROR_NOT_ENOUGH_MEMORY)), "not enough memory to read {}", found.path);
     let times = (found.modified, found.accessed, found.created);
     if let Ok(Reached::Large) = reached {
-        gathered.large.push(Large { path: found.path.to_owned(), size: found.size, times, marked: has_mark(&content) });
+        let place = OsString::from_wide(found.wide).into();
+        gathered.large.push(Large { path: found.path.to_owned(), place, size: found.size, times, marked: has_mark(&content) });
     }
     if let Ok(Reached::End { .. } | Reached::Head) = reached {
         gathered.files += 1;
@@ -296,6 +307,7 @@ fn visit_one((gathered, wide): &mut Scratch, found: &Found, reader: &Reader, vis
     read::release(&mut content);
     gathered.content = content;
 }
+
 /// How the files of a folder search are put in order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Order {

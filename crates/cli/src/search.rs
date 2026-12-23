@@ -590,7 +590,7 @@ impl Run<'_> {
             None => sweep::files(root, options, whole, &visit)?,
         };
         let large = gathered.iter_mut().flat_map(|g| std::mem::take(&mut g.large)).collect();
-        gathered.extend(self.in_pieces(root, &prefix, large, detect, whole, &visit)?);
+        gathered.extend(self.in_pieces(root, &prefix, large, detect, whole, &visit));
         for g in &gathered {
             totals.files_searched += g.files;
             totals.bytes_searched += g.bytes;
@@ -619,10 +619,10 @@ impl Run<'_> {
 
     /// The large text files of a folder, searched in pieces, or whole with `visit` when a file's text is not its
     /// bytes or reading it in pieces failed.
-    fn in_pieces(&self, root: &Path, prefix: &str, large: Vec<sweep::Large>, detect: Detect, whole: bool, visit: &sweep::Visit<'_>) -> io::Result<Vec<sweep::Gathered>> {
+    fn in_pieces(&self, root: &Path, prefix: &str, large: Vec<sweep::Large>, detect: Detect, whole: bool, visit: &sweep::Visit<'_>) -> Vec<sweep::Gathered> {
         let folder = std::path::absolute(root).ok();
         let (cut, mut uncut): (Vec<_>, Vec<_>) = large.into_iter().partition(|file| self.input.plain_for(&file.path) && !file.marked);
-        let places: Vec<_> = cut.iter().map(|file| (root.join(&file.path), file.size)).collect();
+        let places: Vec<_> = cut.iter().map(|file| (file.place.clone(), file.size)).collect();
         let outputs: Vec<_> = cut
             .iter()
             .map(|file| {
@@ -669,8 +669,8 @@ impl Run<'_> {
             }
             gathered.push(sweep::Gathered::of(file, out.out, Outcome { lines: outcome.lines, matches: outcome.matches }));
         }
-        gathered.extend(sweep::files_left(root, &uncut, self.plan.walk_options(self.s).threads, whole, visit)?);
-        Ok(gathered)
+        gathered.extend(sweep::files_left(&uncut, self.plan.walk_options(self.s).threads, whole, visit));
+        gathered
     }
     /// --files: the files a search would read, in order.
     #[allow(clippy::too_many_arguments)]

@@ -5,6 +5,7 @@
 //! uses no processor; those are started one at a time, each by the one before
 //! it once that has found work, so a small folder is searched before many of
 //! them exist and does not pay for starting them.
+use crate::account;
 use std::{
     any::Any,
     panic::AssertUnwindSafe,
@@ -69,8 +70,11 @@ impl<W: Fn(&mut Member) -> S + Sync, S: Send> Crew<W, S> {
     fn serve<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, follower: bool) {
         let follow = || self.add(scope);
         let mut member = Member { follow: if follower { Some(&follow) } else { None }, broken: &self.broken };
+        account::thread_begins();
         // Nothing of an ended thread is used after a panic, which goes on to the caller.
-        match std::panic::catch_unwind(AssertUnwindSafe(|| (self.work)(&mut member))) {
+        let ended = std::panic::catch_unwind(AssertUnwindSafe(|| (self.work)(&mut member)));
+        account::thread_ends();
+        match ended {
             Ok(state) => self.given.lock().unwrap_or_else(PoisonError::into_inner).push(state),
             Err(panic) => {
                 self.broken.store(true, Ordering::Relaxed);
