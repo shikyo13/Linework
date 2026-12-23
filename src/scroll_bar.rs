@@ -191,10 +191,14 @@ fn page(h: H, s: &State) {
     }
 }
 fn drag(h: H, s: &State, y: i32) {
-    let (Some((taken, _)), Some((_, height))) = (s.held.get(), thumb(h, s)) else { return };
+    let (Some((taken, held)), Some((_, height))) = (s.held.get(), thumb(h, s)) else { return };
     let gap = size(h, GAP);
     let way = client(h).1 - 2 * gap - height;
     let top = (y - taken - gap).clamp(0, way.max(0));
+    if top == held {
+        // One pixel stands for many lines of a long text. Only a move may choose among them.
+        return;
+    }
     s.held.set(Some((taken, top)));
     let last = s.range.get().last as i64;
     scroll_to(h, s, ((top as i64 * last + way as i64 / 2) / way.max(1) as i64) as i32);
@@ -241,7 +245,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize, id: usize, d
                     s.held.set(Some((y - top, top - size(bar, GAP))));
                     invalidate(bar);
                 } else if w & SHIFT != 0 {
-                    s.held.set(Some((height / 2, 0)));
+                    s.held.set(Some((height / 2, top - size(bar, GAP))));
                     drag(bar, s, y);
                 } else {
                     s.paging.set(Some((if y < top { -1 } else { 1 }, y)));
