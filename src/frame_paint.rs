@@ -199,7 +199,9 @@ fn prepare(h: H) -> Option<RECT> {
                         && old.frame.recording == f.recording
                     {
                         damage.top = (HEAD * scale + 48) / 96;
-                        damage.bottom = (ht * 96 / scale - FOOT) * scale / 96 + 1;
+                        // Up to the status bar. A row more would fill its background again
+                        // without the dot, which is outside the damage.
+                        damage.bottom = ((ht * 96 / scale - FOOT) * scale + 48) / 96;
                         if f.sidebar
                             && !f.tabs.is_empty()
                             && f.sidebar_width != old.frame.sidebar_width
