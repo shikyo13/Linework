@@ -24,9 +24,22 @@ use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 pub(super) struct Content {
     art: Art,
-    panes: Vec<(H, [i32; 4], Pixels)>,
-    split: Option<i32>,
+    panes: Vec<Pane>,
     preview: Option<i32>,
+}
+/// What an edge of a pane moves with while the sidebar is dragged.
+#[derive(Clone, Copy)]
+enum Follows {
+    Sidebar,
+    Split,
+    Preview,
+}
+struct Pane {
+    id: H,
+    bounds: [i32; 4],
+    /// The left and the right edge.
+    follows: [Follows; 2],
+    pixels: Pixels,
 }
 pub(super) struct Pixels {
     width: i32,
@@ -93,8 +106,11 @@ pub(super) fn capture(host: H, side: i32) -> Content {
     use linework_editor::sci::*;
     restore_sources();
     let mut panes = Vec::new();
-    let mut split = None;
     unsafe {
+        let second = GetDlgItem(hwnd(host), 701);
+        let mut start = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        MapWindowPoints(second, hwnd(host), &mut start, 1);
+        let side_by_side = !second.is_null() && IsWindowVisible(second) != 0 && start.x > side + 2;
         for id in [700, 701, 622, 623, 710, 711] {
             let h = GetDlgItem(hwnd(host), id);
             if h.is_null() || IsWindowVisible(h) == 0 {
@@ -108,9 +124,6 @@ pub(super) fn capture(host: H, side: i32) -> Content {
                 (&mut r as *mut windows_sys::Win32::Foundation::RECT).cast(),
                 2,
             );
-            if id == 701 && r.left > side + 2 {
-                split = Some(r.left);
-            }
             let (width, height) = (r.right - r.left, r.bottom - r.top);
             if id == 700 || id == 701 {
                 let technology = crate::win::msg(h as H, SCI_GETTECHNOLOGY, 0, 0) as usize;
@@ -139,14 +152,26 @@ pub(super) fn capture(host: H, side: i32) -> Content {
                 });
             }
             if let Some(pixels) = pane_pixels(h as H, width, height) {
-                panes.push((h as H, [r.left, r.top, r.right, r.bottom], pixels));
+                // The second pane's windows have the odd ids. A scroll bar goes with what is right of it.
+                let first = id & 1 == 0;
+                let right = if side_by_side && first { Follows::Split } else { Follows::Preview };
+                let left = match id {
+                    710 | 711 => right,
+                    _ if side_by_side && !first => Follows::Split,
+                    _ => Follows::Sidebar,
+                };
+                panes.push(Pane {
+                    id: h as H,
+                    bounds: [r.left, r.top, r.right, r.bottom],
+                    follows: [left, right],
+                    pixels,
+                });
             }
         }
     }
     Content {
         art: Art::read(host, side),
         panes,
-        split,
         preview: crate::preview::preferred_width(),
     }
 }
@@ -268,13 +293,12 @@ pub(super) struct Scene {
     left: IDCompositionVisual,
     top: IDCompositionVisual,
     caps: Vec<Cap>,
-    panes: Vec<(H, IDCompositionVisual, [i32; 4])>,
+    panes: Vec<(H, IDCompositionVisual, [i32; 4], [Follows; 2])>,
     cfg: Layout,
     max_side: i32,
     min_side: i32,
     top_right: i32,
     top_end: i32,
-    split: Option<i32>,
     preview: Option<i32>,
     last: Option<i32>,
 }
@@ -357,7 +381,7 @@ impl Scene {
             let fixed = add(&tab_art)?;
             clip(&fixed, top_right, head, cfg.width, top_end)?;
             let mut panes = Vec::new();
-            for (h, r, pixels) in data.panes {
+            for Pane { id, bounds, follows, pixels } in data.panes {
                 let v = add(&artwork(
                     edge,
                     pixels.data.as_ptr(),
@@ -365,8 +389,8 @@ impl Scene {
                     pixels.width,
                     pixels.height,
                 )?)?;
-                v.SetOffsetY2(r[1] as f32)?;
-                panes.push((h, v, r));
+                v.SetOffsetY2(bounds[1] as f32)?;
+                panes.push((id, v, bounds, follows));
             }
             Ok(Self {
                 group,
@@ -379,14 +403,13 @@ impl Scene {
                 min_side,
                 top_right,
                 top_end,
-                split: data.split,
                 preview: data.preview,
                 last: None,
             })
         }
     }
     pub(super) fn update_pane(&self, edge: &Edge, h: H, pixels: &Pixels) -> Result<()> {
-        if let Some((_, v, _)) = self.panes.iter().find(|p| p.0 == h) {
+        if let Some((_, v, ..)) = self.panes.iter().find(|p| p.0 == h) {
             unsafe {
                 v.SetContent(&artwork(
                     edge,
@@ -434,23 +457,14 @@ impl Scene {
         // The preview may give way to the sidebar, and the texts' right edge with it.
         let preview = |side| self.preview.map_or(0, |p| crate::preview::width_beside(c.dpi, c.width - side, p));
         let right_delta = preview(c.side) - preview(side);
-        let right = self.panes.iter().map(|p| p.2[2]).max().unwrap_or(0);
-        // A scroll bar moves with the edge it stands at, and so does the text's end beside it.
-        let near = c.px(crate::scroll_bar::WIDTH) + 4;
-        for (_, v, [l, t, r, b]) in &self.panes {
-            let shift = |x: i32| {
-                if (x - c.side).abs() <= 1 {
-                    delta
-                } else if self.split.is_some_and(|s| (-near..=4).contains(&(x - s))) {
-                    (delta + right_delta) / 2
-                } else if x >= right - near {
-                    right_delta
-                } else {
-                    0
-                }
-            };
-            let x = l + shift(*l);
-            let right = r + shift(*r);
+        let shift = |edge: Follows| match edge {
+            Follows::Sidebar => delta,
+            Follows::Split => (delta + right_delta) / 2,
+            Follows::Preview => right_delta,
+        };
+        for (_, v, [l, t, r, b], follows) in &self.panes {
+            let x = l + shift(follows[0]);
+            let right = r + shift(follows[1]);
             unsafe {
                 v.SetOffsetX2(x as f32)?;
             }

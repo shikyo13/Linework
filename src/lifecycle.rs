@@ -1,4 +1,5 @@
 use super::*;
+use crate::scroll_bar::{self, Ground};
 impl App {
     pub(crate) fn save_prefs(&self) {
         let result = state::save_settings(&self.prefs, &self.pref_baseline.borrow(), false, None);
@@ -556,6 +557,7 @@ impl App {
         let map_width = self.map_layout(&mut layout, source_right, sx, area, bottom);
         let right = source_right - map_width;
         let stacked = self.split && self.prefs.stacked;
+        let divider = scale(frame::DIVIDER);
         for p in 0..2 {
             let visible = p < count && self.assigned[p].is_some();
             if !visible {
@@ -581,12 +583,28 @@ impl App {
             } else {
                 bottom
             };
-            let bar = scale(crate::scroll_bar::WIDTH);
+            // The bar stands in the divider after its text, or at the window's edge where there is none.
+            let last = stacked || p + 1 == count;
+            let (ground, bar_x, bar_w) = if !last {
+                (Ground::Divider, x + span - divider, divider)
+            } else if preview_width > 0 {
+                (Ground::Handle, source_right, divider)
+            } else {
+                let room = scale(scroll_bar::WIDTH);
+                (Ground::Page, right - room, room)
+            };
+            scroll_bar::stand_on(self.scroll[p], ground);
+            let margin = if ground == Ground::Page { 1 } else { scale(crate::preview::HANDLE_REACH) } as isize;
+            // Every change lays the text out anew.
+            if self.editors[p].send(GETMARGINRIGHT, 0, 0) != margin {
+                self.editors[p].send(SETMARGINRIGHT, 0, margin);
+            }
+            let text_end = if ground == Ground::Handle { right } else { bar_x };
             let header = if self.split { scale(29) } else { 0 };
             layout.set(self.pane_headers[p], self.split.then(|| rect(x, top, dw, header)));
             let top = top + header;
-            layout.set(self.editors[p].hwnd(), Some(rect(x, top, dw - bar, edge - top)));
-            layout.set(self.scroll[p], Some(rect(x + dw - bar, top, bar, edge - top)));
+            layout.set(self.editors[p].hwnd(), Some(rect(x, top, text_end - x, edge - top)));
+            layout.set(self.scroll[p], Some(rect(bar_x, top, bar_w, edge - top)));
         }
         layout.apply();
         for p in 0..count {
@@ -1020,7 +1038,7 @@ impl App {
                 if done { self.save_prefs(); }
             }
             Event::MapReady => self.map_refresh(),
-            Event::MapWheel(w, l) => {
+            Event::TextWheel(w, l) => {
                 if self.current().is_some() {
                     msg(self.edit().hwnd(), WM_MOUSEWHEEL, w, l);
                 }

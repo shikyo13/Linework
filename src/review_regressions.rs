@@ -393,6 +393,19 @@ fn scroll_bar_moves_the_text(app: &mut App, dir: &Path) {
     mouse(WM_LBUTTONUP, client(bar).1 - 5);
     assert_eq!(ask(GETFIRSTVISIBLELINE), ask(LINESONSCREEN) - 1, "a page further");
     assert_eq!(msg(bar, windows_sys::Win32::UI::WindowsAndMessaging::SBM_GETPOS, 0, 0), ask(GETFIRSTVISIBLELINE));
+    // In the preview's divider the thumb scrolls, and all around it is the handle for the width.
+    msg(editor, SETFIRSTVISIBLELINE, 0, 0);
+    crate::scroll_bar::follow(editor);
+    crate::scroll_bar::stand_on(bar, crate::scroll_bar::Ground::Handle);
+    let (width, height) = client(bar);
+    let hit = |x: i32, y: i32| {
+        let mut at = POINT { x, y };
+        unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd(bar), &mut at) };
+        msg(bar, WM_NCHITTEST, 0, (at.y as isize) << 16 | at.x as isize & 0xffff) as i32
+    };
+    assert_eq!(hit(width / 2, 10), HTCLIENT as i32);
+    assert_eq!([hit(0, 10), hit(width - 1, 10), hit(width / 2, height - 5)], [HTTRANSPARENT; 3]);
+    app.layout();
 }
 fn paged_filter_and_native_controls(app: &mut App, dir: &Path) {
     let path = dir.join("paged.txt");

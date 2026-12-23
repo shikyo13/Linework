@@ -49,6 +49,7 @@ unsafe extern "system" fn proc(
                 }
             }
             WM_SIZE => s.size.set(None),
+            WM_NCHITTEST if crate::preview::on_divider(h as H, l) => return HTTRANSPARENT as isize,
             WM_NCDESTROY => {
                 RemoveWindowSubclass(h, Some(proc), id);
                 drop(Box::from_raw(data as *mut State));
