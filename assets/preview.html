@@ -3,18 +3,14 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https://linework-preview.invalid; frame-src about: 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>Document preview</title>
 <style>
-:root{color-scheme:dark;--bg:#18191f;--edge:#30313b;--muted:#afa9bd;--accent:#d4bafa;--bar:#202128;--ink:#e3e0eb;--raise:#26272f;--shade:rgba(0,0,0,.42)}
-:root.light{color-scheme:light;--bg:#fcfbfe;--edge:#ddd9e5;--muted:#686576;--accent:#694a98;--bar:#f6f4fa;--ink:#2b2832;--raise:#ffffff;--shade:rgba(60,50,80,.18)}
+:root{color-scheme:dark;--bg:#18191f;--edge:#30313b;--muted:#afa9bd;--accent:#d4bafa;--ink:#e3e0eb;--raise:#26272f;--shade:rgba(0,0,0,.42)}
+:root.light{color-scheme:light;--bg:#fcfbfe;--edge:#ddd9e5;--muted:#686576;--accent:#694a98;--ink:#2b2832;--raise:#ffffff;--shade:rgba(60,50,80,.18)}
 *{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}
 [hidden]{display:none!important}
 body{display:flex;flex-direction:column;background:var(--bg);font:13px "Segoe UI",sans-serif}
-header{min-height:34px;padding:0 8px 0 16px;display:flex;align-items:center;gap:9px;color:var(--accent);background:var(--bar);border-bottom:1px solid var(--edge);font-weight:600}
-header span{flex:1;min-width:0;font-weight:400;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 button,select,input{font:inherit;color:inherit}
 :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-#cue-toggle{flex:none;height:24px;padding:0 9px;border:1px solid var(--edge);border-radius:5px;background:transparent;color:var(--muted);font-size:12px;white-space:nowrap}
-#cue-toggle:hover,#cue-toggle[aria-expanded=true]{color:var(--accent);border-color:var(--accent)}
-#cue-panel{position:absolute;z-index:5;top:38px;right:8px;width:min(272px,calc(100% - 16px));max-height:calc(100% - 46px);overflow:auto;padding:11px 13px 12px;display:grid;gap:9px;color:var(--ink);background:var(--raise);border:1px solid var(--edge);border-radius:8px;box-shadow:0 10px 30px var(--shade);font-size:12.5px}
+#cue-panel{position:absolute;z-index:5;top:8px;right:8px;width:min(272px,calc(100% - 16px));max-height:calc(100% - 16px);overflow:auto;padding:11px 13px 12px;display:grid;gap:9px;color:var(--ink);background:var(--raise);border:1px solid var(--edge);border-radius:8px;box-shadow:0 10px 30px var(--shade);font-size:12.5px}
 #cue-panel fieldset{margin:0;padding:0;border:0;display:flex;flex-wrap:wrap;gap:4px 12px}
 #cue-panel legend{padding:0 0 5px;color:var(--muted)}
 #cue-panel label{display:flex;align-items:center;gap:6px;min-height:22px}
@@ -37,7 +33,7 @@ iframe{display:block;flex:1;min-width:0;width:100%;height:100%;border:0;backgrou
 #peek .x{color:var(--muted);line-height:1.45;overflow-wrap:anywhere}
 #peek pre{margin:0;font:12px/1.55 "Cascadia Mono",Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:230px;overflow:hidden}
 @media (prefers-reduced-motion:reduce){#peek{transition:none;transform:none}}
-</style></head><body><header>Preview <span id="format"></span><button id="cue-toggle" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="cue-panel" title="Edit cues and other effects in the preview" hidden>Effects</button></header>
+</style></head><body>
 <div id="cue-panel" role="group" aria-label="Preview effects" hidden>
 <fieldset><legend>Mark edited text with</legend>
 <label><input type="radio" name="lw-style" value="pill">Pill</label>
@@ -68,7 +64,7 @@ iframe{display:block;flex:1;min-width:0;width:100%;height:100%;border:0;backgrou
 :root.light{color-scheme:light;--paper:#fcfbfe;--text:#2b2832;--soft:#696474;--accent:#694796;--edge:#dedbe5;--block:#f2f0f6;--warm:#b45f06;--gone:#b63557}
 *{box-sizing:border-box}html,body{margin:0;min-height:100%;background:var(--paper);color:var(--text);overflow-anchor:none}
 body{font:15px/1.62 "Segoe UI",system-ui,sans-serif;overflow-wrap:break-word}
-article{max-width:78ch;padding:clamp(16px,4vw,44px);margin:0 auto}
+article{max-width:78ch;--side:clamp(16px,4vw,44px);padding:16px var(--side) var(--side);margin:0 auto}
 article>:first-child{margin-top:0}h1,h2,h3,h4,h5,h6{font-weight:625;line-height:1.23;letter-spacing:-.015em;margin:1.15em 0 .45em}
 h1{font-size:1.9em}h2{font-size:1.47em}h3{font-size:1.2em}p,ul,ol,pre,table,blockquote{margin:.72em 0 1em}
 a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}li>p{margin:.2em 0}

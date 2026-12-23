@@ -892,7 +892,7 @@ impl App {
         } else {
             frame::RAIL
         };
-        let available = (width * 96 / dpi(self.h) - left - frame::tab_reserve(self.preview_kind().is_some())).max(1);
+        let available = (width * 96 / dpi(self.h) - left - frame::tab_reserve(self.preview_kind().is_some(), self.preview_effects().is_some())).max(1);
         let mut used = 0;
         let mut first = i;
         for index in (self.tab_first..=i).rev() {

@@ -27,7 +27,7 @@ const SHELL_URL: &str = "https://linework-preview.invalid/view";
 const RETRY: usize = 1;
 /// Whether the preview page may run the host's own script with event
 /// listeners and send messages back. Click to source, the Show edit button,
-/// the cue controls in the preview header and Escape-to-source need this.
+/// the panel of effects and Escape-to-source need this.
 ///
 /// Text from the document never runs as script in either mode. It is rebuilt
 /// element by element from an allowlist into an iframe that is sandboxed
@@ -185,6 +185,9 @@ impl View {
         s.script = Some(format!("window.__lw.render({payload})"));
         let controller = if theme_changed { s.controller.clone() } else { None };
         drop(s);
+        if theme_changed {
+            invalidate(self.h);
+        }
         if let Some(c) = controller {
             background(&c, key.light);
         }
@@ -211,6 +214,13 @@ impl View {
                 .and_then(|v| v.ExecuteScript(PCWSTR(script.as_ptr()), &done))
                 .is_ok()
         }
+    }
+    /// Give the page the keyboard.
+    pub fn focus(&self) -> bool {
+        let controller = self.state.borrow().controller.clone();
+        controller.is_some_and(|c| unsafe {
+            c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC).is_ok()
+        })
     }
     /// Bytes from the start of the page on screen to a file position, if a
     /// page of this buffer revision is on screen and holds the position.
@@ -307,6 +317,7 @@ fn message(shared: &Shared, json: &str) {
             }
             .checked(),
         ),
+        Some("effects") => Signal::EffectsPanel(v["open"].as_bool().unwrap_or(false)),
         Some("focus") => Signal::Focus,
         Some(kind @ ("task" | "peek")) => {
             // Like a jump: the page must be one the host sent, and the
@@ -446,12 +457,16 @@ fn background(c: &ICoreWebView2Controller, light: bool) {
         }
     }
 }
+/// The line between the source and the preview, at the left edge of the preview's window.
+pub(super) fn edge(h: H) -> i32 {
+    size(h, 1).max(1)
+}
 fn bounds(c: &ICoreWebView2Controller, h: H) {
     let (w, ht) = client(h);
     if w > 0 && ht > 0 {
         unsafe {
             let _ = c.SetBounds(ComRect {
-                left: 0,
+                left: edge(h),
                 top: 0,
                 right: w,
                 bottom: ht,
@@ -759,6 +774,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 0
             }
             WM_ERASEBKGND => 1,
+            // The line is part of the handle that changes the width, which is the parent's.
+            WM_NCHITTEST => {
+                let mut pt = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
+                ScreenToClient(h, &mut pt);
+                if pt.x < edge(h as H) {
+                    HTTRANSPARENT as isize
+                } else {
+                    DefWindowProcW(h, m, w, l)
+                }
+            }
             WM_PAINT => {
                 let mut ps = std::mem::zeroed();
                 let dc = BeginPaint(h, &mut ps);
@@ -766,6 +791,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 let colors = colors(s.light);
                 let (w, ht) = client(h as H);
                 fill(dc, ps.rcPaint, colors.bg);
+                fill(dc, rect(0, 0, edge(h as H), ht), colors.line);
                 let pad = size(h as H, 16);
                 label(
                     dc,

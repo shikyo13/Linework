@@ -145,6 +145,11 @@ fn label(hit: &Hit, f: &Frame) -> Option<String> {
             } else {
                 "Open document preview"
             }.into(),
+            "previewpanel" => if f.preview_effects == Some(true) {
+                "Close preview effects"
+            } else {
+                "Open preview effects"
+            }.into(),
             "findprev" => "Previous match".into(),
             "p:sort" => if f.sorted { "Sort the results, sorted" } else { "Sort the results" }.into(),
             "p:copyresults" => "Copy the results as shown".into(),

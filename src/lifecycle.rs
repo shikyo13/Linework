@@ -576,15 +576,18 @@ impl App {
         crate::sidebar_grip::layout(self.h, self.prefs.sidebar, sx, self.prefs.light);
         let y = scale(frame::HEAD + frame::TABS);
         // The bar about zero bytes, when the part of the file shown holds a long run of them.
-        let area = y + scale(8) + if self.zeros_caption().is_some() { scale(frame::ZERO_BAR) } else { 0 };
+        let below_bars = y + if self.zeros_caption().is_some() { scale(frame::ZERO_BAR) } else { 0 };
+        let area = below_bars + scale(8);
         let bottom = ht - scale(frame::FOOT);
+        // The texts of the status bar start below the line along its top.
+        let status = bottom + scale(2);
         layout.set(
             self.status_left,
-            Some(rect(scale(29), bottom, (w / 2 - scale(34)).max(1), ht - bottom)),
+            Some(rect(scale(29), status, (w / 2 - scale(34)).max(1), ht - status)),
         );
         layout.set(
             self.status_right,
-            Some(rect(w / 2, bottom, w / 2 - scale(12), ht - bottom)),
+            Some(rect(w / 2, status, w / 2 - scale(12), ht - status)),
         );
         let has_folder = self.prefs.root.is_some();
         let panel = self.search_panel_shown();
@@ -632,7 +635,7 @@ impl App {
         }
         let count = if self.split { 2 } else { 1 };
         let format = self.preview_kind();
-        let preview_width = self.document_preview.layout(self.h, &mut layout, w, sx, area, bottom,
+        let preview_width = self.document_preview.layout(self.h, &mut layout, w, sx, below_bars, bottom,
             self.prefs.document_preview && format.is_some(), self.prefs.light, self.prefs.preview_width);
         let source_right = w - preview_width;
         let map_width = self.map_layout(&mut layout, source_right, sx, area, bottom);
@@ -841,6 +844,7 @@ impl App {
             preview: self.preview_mode && self.report.is_some(),
             can_preview: self.preview_kind().is_some(),
             document_preview: self.prefs.document_preview && self.preview_kind().is_some(),
+            preview_effects: self.preview_effects(),
             report: self.report_label.clone(),
             search_panel: self.search_view,
             panel: frame::PanelState {

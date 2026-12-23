@@ -332,7 +332,7 @@ impl App {
                     self.notice("Preview is available for Markdown, HTML, SVG, CSV and TSV");
                 }
             }
-            "previewcue" | "previewfollow" | "previewshow" | "previewsync" | "previewsource" => {
+            "previewpanel" | "previewcue" | "previewfollow" | "previewshow" | "previewsync" | "previewsource" => {
                 self.preview_command(id)
             }
             "editoreffects" | "paragraphfocus" | "mdbold" | "mditalic" => self.polish_command(id),
