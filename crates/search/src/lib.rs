@@ -11,6 +11,8 @@ pub mod plan;
 pub mod searcher;
 pub mod settings;
 #[cfg(windows)]
+pub mod crew;
+#[cfg(windows)]
 pub mod walk;
 #[cfg(windows)]
 pub mod sweep;

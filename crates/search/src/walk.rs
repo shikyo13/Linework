@@ -16,6 +16,7 @@
 //! Git's global ignore file, then the files given with `--ignore-file`; then
 //! file types.
 use crate::account::{self, Step};
+use crate::crew::{self, Member};
 use crate::ignore::{Rules, Verdict};
 use crate::pick::{Pick, Said};
 use std::{
@@ -63,6 +64,8 @@ pub struct Options<'a> {
     pub extra: &'a [PathBuf],
     /// Ignore files match ignoring letter case (`--ignore-file-case-insensitive`).
     pub ignore_fold: bool,
+    /// Threads at work, 0 for as many as suit it: a listing keeps the processors
+    /// busy, a search of what is in the files keeps more reads going (`reading`).
     pub threads: usize,
     /// How many files of one folder a thread takes at a time. With 0 a thread
     /// handles every file of a folder itself as it lists it, which suits a
@@ -93,7 +96,6 @@ pub struct Options<'a> {
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         Self {
             hidden: false,
             ignore: true,
@@ -104,7 +106,7 @@ impl Default for Options<'_> {
             ignore_parent: true,
             extra: &[],
             ignore_fold: false,
-            threads: (logical * 3 / 4).clamp(1, 12),
+            threads: 0,
             batch: 0,
             gitignore_anywhere: false,
             skip_folders: &[],
@@ -117,6 +119,13 @@ impl Default for Options<'_> {
             report: None,
             failure: None,
         }
+    }
+}
+
+impl Options<'_> {
+    /// For a walk that reads each file it finds: more threads, unless their number was given.
+    pub fn reading(self) -> Self {
+        Self { threads: if self.threads == 0 { crew::reading_threads() } else { self.threads }, ..self }
     }
 }
 
@@ -387,20 +396,8 @@ pub fn walk<S: Send>(
             .unwrap_or_else(|| format!("{}/", absolute.to_string_lossy().replace('\\', "/").trim_end_matches('/'))),
     };
     let (shared, state, visit) = (&shared, &state, &visit);
-    let joined: Vec<_> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..options.threads.max(1)).map(|_| scope.spawn(move || work(shared, options, state, visit))).collect();
-        workers.into_iter().map(|worker| worker.join()).collect()
-    });
-    // Every thread has ended; a panic in one goes on to the caller, as it
-    // would have without threads.
-    let mut states = Vec::with_capacity(joined.len());
-    for result in joined {
-        match result {
-            Ok(state) => states.push(state),
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    }
-    Ok(states)
+    let threads = if options.threads == 0 { crew::working_threads() } else { options.threads };
+    Ok(crew::run(threads, |member| work(shared, options, state, visit, member)))
 }
 
 /// Stops the walk when the thread holding it unwinds from a panic.
@@ -417,15 +414,15 @@ impl Drop for StopOnPanic<'_> {
     }
 }
 
-fn work<S>(shared: &Shared, options: Options, state: &(impl Fn() -> S + Sync), visit: &(impl Fn(&mut S, &Found) + Sync)) -> S {
+fn work<S>(shared: &Shared, options: Options, state: &(impl Fn() -> S + Sync), visit: &(impl Fn(&mut S, &Found) + Sync), member: &mut Member) -> S {
     let _stop = StopOnPanic(shared);
     account::thread_begins();
-    let state = labour(shared, options, state(), visit);
+    let state = labour(shared, options, state(), visit, member);
     account::thread_ends();
     state
 }
 
-fn labour<S>(shared: &Shared, options: Options, mut state: S, visit: &(impl Fn(&mut S, &Found) + Sync)) -> S {
+fn labour<S>(shared: &Shared, options: Options, mut state: S, visit: &(impl Fn(&mut S, &Found) + Sync), member: &mut Member) -> S {
     let mut own: Vec<Work> = Vec::new();
     let mut scratch = Scratch::default();
     loop {
@@ -455,6 +452,7 @@ fn labour<S>(shared: &Shared, options: Options, mut state: S, visit: &(impl Fn(&
                 }
             }
         };
+        member.found_work();
         let before = own.len();
         match job {
             Work::Folder(job) => folder(job, shared, options, &mut state, visit, &mut own, &mut scratch),

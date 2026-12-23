@@ -132,6 +132,9 @@ impl Plan {
         };
         if let Some(threads) = s.threads {
             options.threads = threads;
+        } else if s.pre.is_some() {
+            // Each file is a program at work, not a wait for the drive.
+            options.threads = crate::crew::working_threads();
         }
         options
     }

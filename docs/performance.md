@@ -1,7 +1,7 @@
 # Performance findings
 
 What we learned making Linework and `lw` fast on very large files and large folders, with the
-measurements behind it. All figures were measured in November 2026 on one Windows 11 PC (Ryzen 7
+measurements behind it. All figures were measured in November and December 2026 on one Windows 11 PC (Ryzen 7
 9800X3D, 8 cores and 16 threads, 96 GiB of memory, NVMe drive). Lower is better for every time and
 memory figure.
 
@@ -93,7 +93,13 @@ These apply to any Windows program that reads many files or very large ones.
 | Read a large file's beginning, and the rest only if it is text | A 32 GB project went from 3.1 s to 1.3 s |
 | Count line numbers in the same pass as the search | Looking up each match's line afterwards re-read 5.4 GB: 1.73 s became 0.55 s |
 | Do not start background work a command does not need | A line count running beside a search nearly doubled it |
+| Read with more threads than the processors can run | 15,306 files that were not in the file cache: 0.32 s with 12 threads, 0.15 s with 48, no gain from more; files in the cache are searched as fast as before |
+| Start the threads beyond the first dozen one after another, each once the one before has found work | Starting 48 at once made a search of 127 files 15% slower; started this way they cost nothing measurable |
 | Avoid NTFS transactions for small saves | Committing one discards all of the file's cached pages, so the next read of a 10 GB file took 430 to 790 ms |
+
+Three other ways of reading many files were measured in December 2026 and gave nothing over opening
+each file by its full path and reading it: opening it relative to an already open folder, opening it by
+its NTFS file number (slower), and overlapped reads with eight files in flight on each thread.
 
 ### The cache limit on a single file
 

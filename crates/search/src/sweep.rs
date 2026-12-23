@@ -5,6 +5,7 @@
 //! The byte search and the pattern engine are still the `memchr` and `regex`
 //! crates here; the walk and the ignore rules are this crate's own.
 use crate::account::{self, Step};
+use crate::crew;
 use crate::walk::{self, Found};
 use std::path::Path;
 use windows_sys::Win32::{
@@ -266,35 +267,30 @@ pub type Visit<'a> = dyn Fn(&FileRead, &mut Vec<u8>) -> Outcome + Sync + 'a;
 /// on the reading thread. With `whole`, a file whose head holds a zero byte
 /// is read to its end too (binary files are then searched, not passed over).
 pub fn files(root: &Path, options: walk::Options, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
-    walk::walk(root, options, Scratch::default, |scratch, found| visit_one(scratch, found, whole, visit))
+    walk::walk(root, options.reading(), Scratch::default, |scratch, found| visit_one(scratch, found, whole, visit))
         .map(|states| states.into_iter().map(|(gathered, ..)| gathered).collect())
 }
 
-/// `files` for a given list of files under `root` (paths relative to it, with their sizes).
+/// `files` for a given list of files under `root` (paths relative to it, with their sizes); 0 threads for as many as suit it.
 pub fn files_listed(root: &Path, list: &[(String, u64)], threads: usize, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let base: Vec<u16> = std::path::absolute(root)?.as_os_str().encode_wide().collect();
     let next = AtomicUsize::new(0);
-    Ok(std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.clamp(1, list.len().max(1)))
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut scratch = Scratch::default();
-                    let mut wide = Vec::new();
-                    loop {
-                        let Some((path, size)) = list.get(next.fetch_add(1, Ordering::Relaxed)) else { return scratch.0 };
-                        wide.clear();
-                        wide.extend_from_slice(&base);
-                        wide.push(u16::from(b'\\'));
-                        wide.extend(path.encode_utf16().map(|unit| if unit == u16::from(b'/') { u16::from(b'\\') } else { unit }));
-                        let found = Found { path, wide: &wide, size: *size, modified: 0, accessed: 0, created: 0 };
-                        visit_one(&mut scratch, &found, whole, visit);
-                    }
-                })
-            })
-            .collect();
-        workers.into_iter().map(|worker| worker.join().expect("a searching thread stopped")).collect()
+    let threads = if threads == 0 { crew::reading_threads() } else { threads };
+    Ok(crew::run(threads.min(list.len()), |member| {
+        let mut scratch = Scratch::default();
+        let mut wide = Vec::new();
+        loop {
+            let Some((path, size)) = list.get(next.fetch_add(1, Ordering::Relaxed)) else { return scratch.0 };
+            member.found_work();
+            wide.clear();
+            wide.extend_from_slice(&base);
+            wide.push(u16::from(b'\\'));
+            wide.extend(path.encode_utf16().map(|unit| if unit == u16::from(b'/') { u16::from(b'\\') } else { unit }));
+            let found = Found { path, wide: &wide, size: *size, modified: 0, accessed: 0, created: 0 };
+            visit_one(&mut scratch, &found, whole, visit);
+        }
     }))
 }
 

@@ -475,7 +475,7 @@ fn search_disk(
                 base: Some(&job.root),
                 skip_folders: SKIPPED_FOLDERS,
                 failure: Some(&failure),
-                ..job.plan.walk_options(&job.settings)
+                ..job.plan.walk_options(&job.settings).reading()
             };
             let separator = std::path::MAIN_SEPARATOR_STR;
             let lists = linework_search::walk::walk(place, options, Vec::<FileResult>::new, |done, found| {
