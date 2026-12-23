@@ -112,6 +112,21 @@ Files of 60 MB, enough of them to keep all threads busy before, gain little. Whe
 after the first piece, the search takes up to 25 ms longer than before, because the pieces already
 begun are finished.
 
+Smaller files are read into a buffer that each thread keeps from file to file and does not clear.
+Before, every file got a new buffer of 2 MiB, and 1 MiB of it was cleared before each read, also for a
+file of 1 KB. Medians of 3 to 15 runs of a search for text that is nowhere, about half of the processors in use
+by other programs:
+
+| Folder | Before | After |
+|-|-|-|
+| 61,838 files in the file cache | 2.61 s | 0.54 s |
+| The same files, not in the file cache | 3.15 s | 1.18 s |
+| 15,306 files that are not in the file cache | 0.78 s | 0.24 s |
+| 689 files in the file cache | 0.051 s | 0.020 s |
+
+The first of these searches took 26 s of processor time before and takes 4 s now. Files of 2 to 12 MB,
+and a log of 3 GB searched by its name, take as long as before.
+
 ## Where the time goes
 
 Matching text is a small part of searching files. In a 29,498-file search on one thread, 42.7% of
@@ -136,6 +151,7 @@ These apply to any Windows program that reads many files or very large ones.
 | Read with more threads than the processors can run | 15,306 files that were not in the file cache: 0.32 s with 12 threads, 0.15 to 0.18 s with 48, no gain from more. Another folder, of 61,838 files, gained only 1.1 to 1.5 times. Files in the cache are searched as fast as before |
 | Use the buffer of one large file again for the next | Windows clears the pages of new memory: whole-file searches of 60 files of 26 MB took 1.5 times as long on one thread, and 1.2 times with the default number of threads, when each buffer was freed after its file |
 | Do not clear a buffer before reading into it | Clearing 4 MiB before each read took about a seventh of the time of a search on one thread |
+| Read small files into a buffer that is kept, and do not clear it | A new buffer of 2 MiB for each file, cleared before each read, took four fifths of the time of a search of 61,838 files |
 | Start the threads beyond the first dozen one after another, each once the one before has found work | Starting 48 at once made a search of 127 files 15% slower; started this way they cost nothing measurable |
 | Avoid NTFS transactions for small saves | Committing one discards all of the file's cached pages, so the next read of a 10 GB file took 430 to 790 ms |
 
