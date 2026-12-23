@@ -79,8 +79,8 @@ the 16 processors busy.
 | Memory for the 3 GB log when little of it is printed | 3,229 MB | 61 MB |
 
 What is printed is still gathered in memory first. With `-j1` files are cut from 24 MiB on: below that,
-counting the lines of every piece costs more than it saves. Files of 26 MB then take 0.87 to 0.99 of the
-time, and files of 60 MB 0.75.
+counting the lines of every piece costs more than it saves. Files of 26 MB then take about as long as
+before, and files of 60 MB 0.75 of the time.
 
 A line can only be numbered once the lines before it are counted, so each thread first counts the
 lines of its piece, then waits for the pieces before it to be counted, then searches. The same order
@@ -109,7 +109,7 @@ other programs:
 | 15 files of 18 to 21 MB, text that is nowhere | 0.204 s | 0.072 s |
 
 Files of 60 MB, enough of them to keep all threads busy before, gain little. When the list fills up
-after the first piece, the search takes up to 15 ms longer than before, because the pieces already
+after the first piece, the search takes up to 25 ms longer than before, because the pieces already
 begun are finished.
 
 ## Where the time goes
