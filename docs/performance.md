@@ -78,9 +78,9 @@ the 16 processors busy.
 | The same files, text that is nowhere | 0.065 s | 0.060 s |
 | Memory for the 3 GB log when little of it is printed | 3,229 MB | 61 MB |
 
-What is printed is still gathered in memory first. With `-j1` a single file gains as well (3 GB log
-0.48 of the time), but a folder of many files just over 16 MiB in which nothing is found takes about a
-tenth longer than before.
+What is printed is still gathered in memory first. With `-j1` files are cut from 24 MiB on: below that,
+counting the lines of every piece costs more than it saves. Files of 26 MB then take 0.87 to 0.99 of the
+time, and files of 60 MB 0.75.
 
 A line can only be numbered once the lines before it are counted, so each thread first counts the
 lines of its piece, then waits for the pieces before it to be counted, then searches. The same order
@@ -108,6 +108,10 @@ other programs:
 | The same, `^2026`, which fills the list at once | 0.023 s | 0.027 s |
 | 15 files of 18 to 21 MB, text that is nowhere | 0.204 s | 0.072 s |
 
+Files of 60 MB, enough of them to keep all threads busy before, gain little. When the list fills up
+after the first piece, the search takes up to 15 ms longer than before, because the pieces already
+begun are finished.
+
 ## Where the time goes
 
 Matching text is a small part of searching files. In a 29,498-file search on one thread, 42.7% of
@@ -130,6 +134,7 @@ These apply to any Windows program that reads many files or very large ones.
 | Count line numbers in the same pass as the search | Looking up each match's line afterwards re-read 5.4 GB: 1.73 s became 0.55 s |
 | Do not start background work a command does not need | A line count running beside a search nearly doubled it |
 | Read with more threads than the processors can run | 15,306 files that were not in the file cache: 0.32 s with 12 threads, 0.15 to 0.18 s with 48, no gain from more. Another folder, of 61,838 files, gained only 1.1 to 1.5 times. Files in the cache are searched as fast as before |
+| Use the buffer of one large file again for the next | Windows clears the pages of new memory: whole-file searches of 60 files of 26 MB took 1.5 times as long on one thread, and 1.2 times on 12, when each buffer was freed after its file |
 | Do not clear a buffer before reading into it | Clearing 4 MiB before each read took about a seventh of the time of a search on one thread |
 | Start the threads beyond the first dozen one after another, each once the one before has found work | Starting 48 at once made a search of 127 files 15% slower; started this way they cost nothing measurable |
 | Avoid NTFS transactions for small saves | Committing one discards all of the file's cached pages, so the next read of a 10 GB file took 430 to 790 ms |
