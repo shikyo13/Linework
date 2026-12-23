@@ -337,6 +337,7 @@ pub fn search_with_streams<'a>(
         let allowance = Allowance { hits: req.max_hits.saturating_sub(report.hits.len()), memory: RESULT_MEMORY.saturating_sub(memory) };
         let mut file = FileScan::new(&job, &buf.path, allowance, cancel);
         let result = file.read(buf.reader, &mut block);
+        empty_for_next(&mut block);
         report.files_scanned += 1;
         match result {
             Ok(()) => {
@@ -423,6 +424,12 @@ struct FileResult {
     truncated: bool,
 }
 
+/// Empties a buffer that is kept for the next file. One that a very long line made larger gives that memory back.
+fn empty_for_next(block: &mut Vec<u8>) {
+    block.clear();
+    block.shrink_to(KEPT_BUFFER);
+}
+
 /// What one thread of a folder search has: what its files gave, and the buffer it reads them into.
 #[derive(Default)]
 struct Worker {
@@ -463,9 +470,7 @@ fn search_disk(
             return;
         }
         let file = search_file(job, path, clean, allowance(), cancel, searched, &mut worker.block);
-        // A very long line may have made it larger.
-        worker.block.clear();
-        worker.block.shrink_to(KEPT_BUFFER);
+        empty_for_next(&mut worker.block);
         let total = hits.fetch_add(file.hits.len(), Ordering::Relaxed) + file.hits.len();
         let used = memory.fetch_add(file.memory, Ordering::Relaxed) + file.memory;
         if total >= req.max_hits || used > RESULT_MEMORY || file.truncated {
