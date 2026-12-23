@@ -650,7 +650,7 @@ impl Pane {
         PREFERRED.set(None);
         if !open {
             if let Some(view) = &self.web {
-                layout.set(view.h, None);
+                view.hide(layout);
             }
             self.requested = None;
             self.cue_caret = None;
@@ -665,7 +665,7 @@ impl Pane {
         };
         PREFERRED.set(Some(preferred_width));
         let width = width_beside(dpi(parent), right - left, preferred_width);
-        layout.set(view.h, Some(rect(right - width, top, width, bottom - top)));
+        view.place(layout, parent, rect(right - width, top, width, bottom - top));
         width
     }
 }
@@ -681,39 +681,6 @@ pub(crate) fn width_beside(dpi: i32, space: i32, preferred: i32) -> i32 {
     let least = size(165).min(space / 2);
     let ideal = if preferred > 0 { size(preferred) } else { (space / 2).min(size(760)) };
     ideal.clamp(least, (space - least).max(least))
-}
-/// With a scroll bar in the middle of the strip, its handle reaches this far to the left. Texts leave it free.
-pub(crate) const HANDLE_REACH: i32 = 4;
-/// Whether a mouse message's screen position over a child of the main window is on the handle.
-pub(crate) fn on_divider(child: H, l: isize) -> bool {
-    use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::ScreenToClient, UI::WindowsAndMessaging::GetParent};
-    let mut at = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
-    let host = unsafe { GetParent(hwnd(child)) };
-    unsafe { ScreenToClient(host, &mut at) };
-    divider_offset(host as H, at.x, at.y).is_some()
-}
-pub(crate) fn divider_offset(host: H, x: i32, y: i32) -> Option<i32> {
-    use windows_sys::Win32::{
-        Foundation::RECT, Graphics::Gdi::MapWindowPoints, UI::WindowsAndMessaging::*,
-    };
-    unsafe {
-        let pane = GetDlgItem(hwnd(host), 760);
-        if pane.is_null() || IsWindowVisible(pane) == 0 {
-            return None;
-        }
-        let mut r: RECT = std::mem::zeroed();
-        if GetWindowRect(pane, &mut r) == 0 {
-            return None;
-        }
-        MapWindowPoints(
-            std::ptr::null_mut(),
-            hwnd(host),
-            (&mut r as *mut RECT).cast(),
-            2,
-        );
-        (x >= r.left - size(host, HANDLE_REACH) && x < r.left + web::edge(host) && y >= r.top && y < r.bottom)
-            .then_some(r.left - x)
-    }
 }
 impl App {
     pub(crate) fn preview_kind(&self) -> Option<Kind> {

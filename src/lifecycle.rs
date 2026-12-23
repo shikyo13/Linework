@@ -497,11 +497,11 @@ impl App {
         let bottom = ht - scale(frame::FOOT);
         // The texts of the status bar start below the line along its top.
         let status = bottom + scale(2);
-        layout.set(
+        layout.set_anew(
             self.status_left,
             Some(rect(scale(29), status, (w / 2 - scale(34)).max(1), ht - status)),
         );
-        layout.set(
+        layout.set_anew(
             self.status_right,
             Some(rect(w / 2, status, w / 2 - scale(12), ht - status)),
         );
@@ -594,7 +594,7 @@ impl App {
                 (Ground::Page, right - room, room)
             };
             scroll_bar::stand_on(self.scroll[p], ground);
-            let margin = if ground == Ground::Page { 1 } else { scale(crate::preview::HANDLE_REACH) } as isize;
+            let margin = if ground == Ground::Page { 1 } else { scale(crate::divider::HANDLE_REACH) } as isize;
             // Every change lays the text out anew.
             if self.editors[p].send(GETMARGINRIGHT, 0, 0) != margin {
                 self.editors[p].send(SETMARGINRIGHT, 0, margin);
@@ -1031,9 +1031,12 @@ impl App {
             Event::PreviewWidth(x, done) => {
                 let scale = dpi(self.h);
                 let width = (((client(self.h).0 - x) * 96 + scale / 2) / scale).max(1);
-                if self.prefs.preview_width != width {
-                    self.prefs.preview_width = width;
+                let before = std::mem::replace(&mut self.prefs.preview_width, width);
+                if before != width {
                     self.resize_client();
+                    crate::divider::paint_step(self.h);
+                    // To the right, the preview has waited before the divider moved.
+                    if width > before && !done { crate::divider::wait_for_picture(); }
                 }
                 if done { self.save_prefs(); }
             }

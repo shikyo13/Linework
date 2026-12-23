@@ -229,7 +229,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
                 if grab {
                     DRAG_SIDE.set(true);
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);
-                } else if let Some(offset) = crate::preview::divider_offset(host, x, y) {
+                } else if let Some(offset) = crate::divider::offset(host, x, y) {
                     DRAG_PREVIEW.set(Some(offset));
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);
                 }
@@ -256,7 +256,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
                     f.sidebar
                         && (pt.x - size(host, f.sidebar_width)).abs() <= size(host, 5)
                         && pt.y > size(host, frame::HEAD)
-                }) || crate::preview::divider_offset(host, pt.x, pt.y).is_some() {
+                }) || crate::divider::offset(host, pt.x, pt.y).is_some() {
                     SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
                     1
                 } else {
@@ -271,7 +271,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
                     y: (l >> 16) as i16 as i32,
                 };
                 windows_sys::Win32::Graphics::Gdi::ScreenToClient(h, &mut pt);
-                if crate::preview::divider_offset(host, pt.x, pt.y).is_some() {
+                if crate::divider::offset(host, pt.x, pt.y).is_some() {
                     push(Event::TextWheel(w, l));
                     return 0;
                 }

@@ -6,6 +6,7 @@ mod compare;
 mod review;
 mod commands;
 mod dialogs;
+mod divider;
 mod events;
 mod editor_resize;
 mod scroll_bar;
