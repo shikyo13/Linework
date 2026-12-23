@@ -159,7 +159,7 @@ impl<'q> Searcher<'q> {
             self.done = true;
         }
         // Count up to the piece's end, so the caller may drop what it does not keep.
-        if self.config.numbered && self.abs(text.len()) > self.counted_at {
+        if !last && self.config.numbered && self.abs(text.len()) > self.counted_at {
             let from = (self.counted_at - self.base) as usize;
             self.counted += memchr::memchr_iter(self.line_end, &text[from..]).count() as u64;
             self.counted_at = self.abs(text.len());

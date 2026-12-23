@@ -416,10 +416,7 @@ impl Drop for StopOnPanic<'_> {
 
 fn work<S>(shared: &Shared, options: Options, state: &(impl Fn() -> S + Sync), visit: &(impl Fn(&mut S, &Found) + Sync), member: &mut Member) -> S {
     let _stop = StopOnPanic(shared);
-    account::thread_begins();
-    let state = labour(shared, options, state(), visit, member);
-    account::thread_ends();
-    state
+    labour(shared, options, state(), visit, member)
 }
 
 fn labour<S>(shared: &Shared, options: Options, mut state: S, visit: &(impl Fn(&mut S, &Found) + Sync), member: &mut Member) -> S {

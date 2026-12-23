@@ -3,6 +3,7 @@
 //! file's first zero byte, which ends the search of a file found in a folder.
 use crate::{chunks::count_byte, printer::FileOut};
 use linework_search::{
+    account::{self, Step},
     pieces::{Lines, Next, Search},
     plan::Plan,
 };
@@ -30,8 +31,13 @@ impl<'a> Search for PrintedPieces<'_, 'a> {
     type Found = FileOut<'a>;
 
     fn held(&self, lines: &Lines) -> Option<Held> {
+        let checking = account::begin();
         let zero = if self.zero_ends { memchr::memchr(0, lines.own()) } else { None };
-        Some(Held { lines: count_byte(lines.own(), b'\n'), zero: zero.map(|at| lines.start() + at as u64) })
+        account::end(Step::Binary, checking);
+        let counting = account::begin();
+        let held = Held { lines: count_byte(lines.own(), b'\n'), zero: zero.map(|at| lines.start() + at as u64) };
+        account::end(Step::Match, counting);
+        Some(held)
     }
 
     fn joined(&self, before: Held, held: Held) -> Held {
@@ -49,7 +55,7 @@ impl<'a> Search for PrintedPieces<'_, 'a> {
         });
         let mut found = self.files[file].piece();
         let mut searcher = self.plan.searcher(None).starting_at(lines.start(), before.lines);
-        searcher.piece(lines.text, lines.base, lines.from, to, lines.last || held.zero.is_some(), &mut found);
+        searcher.piece(lines.text, lines.base, lines.from, to, true, &mut found);
         let next = if found.satisfied() { self.when_satisfied } else { Next::RestOfFile };
         (Some(found), next)
     }

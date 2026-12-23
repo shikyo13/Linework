@@ -10,8 +10,8 @@ pub mod pick;
 pub mod plan;
 pub mod searcher;
 pub mod settings;
-#[cfg(windows)]
 pub mod crew;
+pub mod turns;
 #[cfg(windows)]
 pub mod pieces;
 #[cfg(windows)]

@@ -7,7 +7,11 @@
 //!
 //! One set of threads takes the pieces of all the files in turn, so that many
 //! files of 20 MB keep the threads as busy as one of 10 GB does.
-use crate::{crew, input::read_at};
+use crate::{
+    account::{self, Step},
+    crew::{self, Member},
+    input::read_at,
+};
 use std::{
     fs::File,
     io,
@@ -17,9 +21,6 @@ use std::{
         Condvar, Mutex, PoisonError,
     },
 };
-
-/// Files larger than this are worth cutting.
-pub use crate::read::LARGE;
 
 /// How much of the file one piece covers.
 const PIECE: u64 = 4 << 20;
@@ -32,8 +33,6 @@ pub struct Lines<'b> {
     pub text: &'b [u8],
     pub base: u64,
     pub from: usize,
-    /// Whether the last of them is the file's last line.
-    pub last: bool,
 }
 
 impl Lines<'_> {
@@ -44,6 +43,11 @@ impl Lines<'_> {
     /// Where the first of them starts in the file.
     pub fn start(&self) -> u64 {
         self.base + self.from as u64
+    }
+
+    /// Where the last of them ends in the file.
+    pub fn end(&self) -> u64 {
+        self.base + self.text.len() as u64
     }
 }
 
@@ -62,6 +66,10 @@ pub trait Search: Sync {
     /// What searching a piece gives.
     type Found: Send;
 
+    /// Whether the first piece of all is searched before the others are begun,
+    /// for a search that often finds all it wants there.
+    const FIRST_ALONE: bool = false;
+
     /// What a piece holds; None when its file cannot be searched in pieces after all.
     fn held(&self, lines: &Lines) -> Option<Self::Held>;
 
@@ -78,8 +86,6 @@ pub struct Searched<F, H> {
     pub found: Vec<F>,
     /// What the file holds up to the first piece that was not read.
     pub held: H,
-    /// Whether every piece was searched, which is not so when the search ended early.
-    pub complete: bool,
 }
 
 /// Adds up what the pieces hold, in the order of the file.
@@ -171,7 +177,7 @@ fn lines_of<'b>(file: &File, len: u64, start: u64, end: u64, buffer: &'b mut Vec
         reach *= 2;
         fill(buffer, base + looked as u64 + reach as u64)?;
     };
-    Ok(Some(Lines { text: &buffer[..to], base, from, last: base + to as u64 == len }))
+    Ok(Some(Lines { text: &buffer[..to], base, from }))
 }
 
 /// A file while its pieces are searched.
@@ -190,13 +196,23 @@ impl<H: Copy + Default> Underway<'_, H> {
     fn piece<S: Search<Held = H>>(&self, number: usize, piece: usize, search: &S, handle: &File, buffer: &mut Vec<u8>) -> Result<(Option<S::Found>, Next), ()> {
         let start = piece as u64 * PIECE;
         let joined = |before, held| search.joined(before, held);
-        let Some(lines) = lines_of(handle, self.size, start, (start + PIECE).min(self.size), buffer).map_err(drop)? else {
+        let reading = account::begin();
+        let lines = lines_of(handle, self.size, start, (start + PIECE).min(self.size), buffer);
+        account::end(Step::FileRead, reading);
+        let Some(lines) = lines.map_err(drop)? else {
             self.tally.add(piece, H::default(), joined);
             return Ok((None, Next::RestOfFile));
         };
         let held = search.held(&lines).ok_or(())?;
         self.tally.add(piece, held, joined);
-        Ok(self.tally.before(piece).map_or((None, Next::RestOfFile), |before| search.found(number, &lines, before, held)))
+        let waiting = account::begin();
+        let before = self.tally.before(piece);
+        account::end(Step::Wait, waiting);
+        let Some(before) = before else { return Ok((None, Next::RestOfFile)) };
+        let matching = account::begin();
+        let found = search.found(number, &lines, before, held);
+        account::end(Step::Match, matching);
+        Ok(found)
     }
 }
 
@@ -213,15 +229,16 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
             Underway { path, size: *size, first: pieces - own, tally: Tally::new(own), failed: AtomicBool::new(false) }
         })
         .collect();
+    if files.is_empty() {
+        return Vec::new();
+    }
     let (next, ended) = (AtomicUsize::new(0), AtomicBool::new(false));
-    let parts = crew::run(threads.min(pieces), |member| {
+    // One thread's work: the next piece that nobody has taken, until those before `end` are gone.
+    let work = |member: &mut Member, end: usize| {
         let (mut found, mut buffer) = (Vec::new(), Vec::new());
         let mut open: Option<(usize, File)> = None;
         while !stop.load(Ordering::Relaxed) && !ended.load(Ordering::Relaxed) && !member.abandoned() {
-            let piece = next.fetch_add(1, Ordering::Relaxed);
-            if piece >= pieces {
-                break;
-            }
+            let Ok(piece) = next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |piece| (piece < end).then_some(piece + 1)) else { break };
             member.found_work();
             let number = underway.partition_point(|file| file.first <= piece) - 1;
             let file = &underway[number];
@@ -232,7 +249,12 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
             let mut one = || {
                 let handle = match open.take() {
                     Some((held, handle)) if held == number => handle,
-                    _ => File::open(file.path).map_err(drop)?,
+                    _ => {
+                        let opening = account::begin();
+                        let handle = File::open(file.path);
+                        account::end(Step::FileOpen, opening);
+                        handle.map_err(drop)?
+                    }
                 };
                 file.piece(number, piece - file.first, search, &open.insert((number, handle)).1, &mut buffer)
             };
@@ -253,16 +275,19 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
             }
         }
         found
-    });
-    let mut parts: Vec<(usize, usize, S::Found)> = parts.into_iter().flatten().collect();
+    };
+    let mut parts: Vec<(usize, usize, S::Found)> = Vec::new();
+    if S::FIRST_ALONE {
+        parts.extend(crew::run(1, |member| work(member, 1)).into_iter().flatten());
+    }
+    parts.extend(crew::run(threads.min(pieces), |member| work(member, pieces)).into_iter().flatten());
     parts.sort_unstable_by_key(|(piece, ..)| *piece);
     let mut searched: Vec<_> = underway
         .into_iter()
         .map(|file| {
             let sums = file.tally.sums.into_inner().unwrap_or_else(PoisonError::into_inner);
             let held = sums.before.last().copied().unwrap_or_default();
-            let complete = sums.before.len() > sums.held.len() && !file.tally.closed.into_inner();
-            (!file.failed.into_inner()).then_some(Searched { found: Vec::new(), held, complete })
+            (!file.failed.into_inner()).then_some(Searched { found: Vec::new(), held })
         })
         .collect();
     for (_, number, given) in parts {
