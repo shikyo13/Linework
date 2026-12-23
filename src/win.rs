@@ -35,6 +35,9 @@ pub struct Colors {
     pub dim: u32,
     pub accent: u32,
     pub active: u32,
+    /// The thumb of a scroll bar, and the same under the mouse.
+    pub bar: u32,
+    pub bar_hot: u32,
 }
 thread_local! { static CONTRAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 pub fn refresh_contrast() {
@@ -58,11 +61,13 @@ pub fn high_contrast() -> bool {
 pub fn colors(light: bool) -> Colors {
     let p = if light {
         [
-            0xFCFBFE, 0xF6F4FA, 0xFFFFFF, 0xDDD9E5, 0x262332, 0x696479, 0x684C97, 0xEAE3F5,
+            0xFCFBFE, 0xF6F4FA, 0xFFFFFF, 0xDDD9E5, 0x262332, 0x696479, 0x684C97, 0xEAE3F5, 0xC3C0CA,
+            0x9692A1,
         ]
     } else {
         [
-            0x18191F, 0x15161B, 0x202128, 0x30313B, 0xF0EDF7, 0xA3A1B2, 0xCCB2F5, 0x2B2637,
+            0x18191F, 0x15161B, 0x202128, 0x30313B, 0xF0EDF7, 0xA3A1B2, 0xCCB2F5, 0x2B2637, 0x4E515E,
+            0x787988,
         ]
     };
     Colors {
@@ -74,6 +79,8 @@ pub fn colors(light: bool) -> Colors {
         dim: hx(p[5]),
         accent: hx(p[6]),
         active: hx(p[7]),
+        bar: hx(p[8]),
+        bar_hot: hx(p[9]),
     }
 }
 thread_local! {static FONTS:RefCell<Vec<(i32,i32,bool,H)>>=const{RefCell::new(Vec::new())};pub static LIGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}

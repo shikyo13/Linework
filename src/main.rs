@@ -8,6 +8,7 @@ mod commands;
 mod dialogs;
 mod events;
 mod editor_resize;
+mod scroll_bar;
 mod forms;
 mod frame;
 mod glide;

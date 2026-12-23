@@ -558,10 +558,6 @@ impl App {
         let stacked = self.split && self.prefs.stacked;
         for p in 0..2 {
             let visible = p < count && self.assigned[p].is_some();
-            let large = visible
-                && self.assigned[p]
-                    .and_then(|id| self.idx(id))
-                    .is_some_and(|i| self.buffers[i].large);
             if !visible {
                 layout.set(self.editors[p].hwnd(), None);
                 layout.set(self.pane_headers[p], None);
@@ -585,12 +581,12 @@ impl App {
             } else {
                 bottom
             };
-            let sb = if large { scale(15) } else { 0 };
+            let bar = scale(crate::scroll_bar::WIDTH);
             let header = if self.split { scale(29) } else { 0 };
             layout.set(self.pane_headers[p], self.split.then(|| rect(x, top, dw, header)));
             let top = top + header;
-            layout.set(self.editors[p].hwnd(), Some(rect(x, top, dw - sb, edge - top)));
-            layout.set(self.scroll[p], large.then(|| rect(x + dw - sb, top, sb, edge - top)));
+            layout.set(self.editors[p].hwnd(), Some(rect(x, top, dw - bar, edge - top)));
+            layout.set(self.scroll[p], Some(rect(x + dw - bar, top, bar, edge - top)));
         }
         layout.apply();
         for p in 0..count {
@@ -1382,6 +1378,10 @@ impl App {
         }
     }
     fn tick(&mut self) {
+        // Lines wrapped in the background lengthen a text without painting it.
+        for editor in &self.editors {
+            crate::scroll_bar::follow(editor.hwnd());
+        }
         // A file whose view has not painted within a second counts its lines anyway.
         let late: Vec<u64> = self
             .count_after_paint

@@ -457,9 +457,9 @@ fn background(c: &ICoreWebView2Controller, light: bool) {
         }
     }
 }
-/// The line between the source and the preview, at the left edge of the preview's window.
+/// The strip between the source and the preview, at the left edge of the preview's window.
 pub(super) fn edge(h: H) -> i32 {
-    size(h, 1).max(1)
+    size(h, 13)
 }
 fn bounds(c: &ICoreWebView2Controller, h: H) {
     let (w, ht) = client(h);
@@ -774,7 +774,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 0
             }
             WM_ERASEBKGND => 1,
-            // The line is part of the handle that changes the width, which is the parent's.
+            // The strip is the handle that changes the width, which is the parent's.
             WM_NCHITTEST => {
                 let mut pt = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
                 ScreenToClient(h, &mut pt);
@@ -791,11 +791,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 let colors = colors(s.light);
                 let (w, ht) = client(h as H);
                 fill(dc, ps.rcPaint, colors.bg);
-                fill(dc, rect(0, 0, edge(h as H), ht), colors.line);
+                fill(dc, rect(0, 0, edge(h as H), ht), colors.panel);
                 let pad = size(h as H, 16);
+                let left = edge(h as H) + pad;
                 label(
                     dc,
-                    rect(pad, pad, (w - 2 * pad).max(0), ht.min(size(h as H, 88))),
+                    rect(left, pad, (w - left - pad).max(0), ht.min(size(h as H, 88))),
                     &s.status,
                     colors.dim,
                     size(h as H, 13),

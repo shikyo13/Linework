@@ -670,9 +670,8 @@ impl Pane {
             (space / 2).min(size(parent, 760))
         };
         let width = ideal.clamp(min_width, (space - min_width).max(min_width));
-        let gap = size(parent, 6).max(1);
         layout.set(view.h, Some(rect(right - width, top, width, bottom - top)));
-        width + gap
+        width
     }
 }
 pub(crate) fn divider_offset(host: H, x: i32, y: i32) -> Option<i32> {
@@ -694,7 +693,7 @@ pub(crate) fn divider_offset(host: H, x: i32, y: i32) -> Option<i32> {
             (&mut r as *mut RECT).cast(),
             2,
         );
-        (x >= r.left - size(host, 6).max(1) && x < r.left + web::edge(host) && y >= r.top && y < r.bottom)
+        (x >= r.left && x < r.left + web::edge(host) && y >= r.top && y < r.bottom)
             .then_some(r.left - x)
     }
 }
