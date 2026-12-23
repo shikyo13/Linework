@@ -257,6 +257,13 @@
     return S.root;
   }
 
+  /** What the divider uncovers beside the page has the page's own ground, until the page has moved there. */
+  function groundBeside(d, own) {
+    const clear = color => color === "transparent" || color === "rgba(0, 0, 0, 0)";
+    const its = own && [d.documentElement, d.body].map(el => getComputedStyle(el).backgroundColor).find(color => !clear(color));
+    document.documentElement.style.background = own ? its || "Canvas" : "";
+  }
+
   /** Put the styles of the page's head into the frame's, after Linework's, unless they are there. */
   function styleSheet(d, styles) {
     const next = [...styles.childNodes];
@@ -1416,6 +1423,7 @@
     const lost = e && same && S.opts.ghosts && e.kind === "type" && e.del >= 2 && S.rev === e.prev && !e.quiet
       ? doomed(root, e) : "";
     patch(root, out, same, win);
+    groundBeside(d, !!out.page);
     if (S.view !== p.view) S.followed = -1;
     S.view = p.view; S.rev = p.rev; S.mapped = mapped;
     if (p.kind !== "Markdown" && !panel.hidden) openPanel(false);
@@ -1523,10 +1531,24 @@
     document.body.style.marginLeft = covered / devicePixelRatio + "px";
     if (holds) hold(win);
   }
+  // While an edge is dragged, the host writes how much is covered into memory shared with this page.
+  // Read at every refresh, it needs no message through the host's busy main thread.
+  let live = null, riding = false;
+  if (window.chrome && chrome.webview) chrome.webview.addEventListener("sharedbufferreceived", e => { live = new Int32Array(e.getBuffer()); });
+  function ride() {
+    if (riding || !live) return;
+    riding = true;
+    (function step() {
+      riding = live[1] === 1;
+      if (!riding) return;
+      if (live[0] !== covered) cover(live[0]);
+      requestAnimationFrame(step);
+    })();
+  }
   // Zoom or another screen changes how many of the screen's pixels one of the page's stands for.
   (function watch() {
     matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener("change", () => { cover(covered); watch(); }, {once: true});
   })();
 
-  window.__lw = {render, cover, options, effects, show, rest, reveal, where, track, peeked};
+  window.__lw = {render, cover, ride, options, effects, show, rest, reveal, where, track, peeked};
 })();

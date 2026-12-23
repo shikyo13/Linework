@@ -123,7 +123,7 @@ fn render(
             s.fill(0, 0, w + 2, ht + 2, p.bg);
         }
         shell.header(zoomed);
-        shell.side(side, !crate::sidebar_grip::owns_edge());
+        shell.side(side, !crate::edge_drag::owns_edge());
         shell.tabs(side);
         if let Some((caption, measured)) = &f.zeros {
             shell.zeros(side, caption, *measured);
