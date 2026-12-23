@@ -446,7 +446,7 @@ fn search_disk(
         memory: RESULT_MEMORY.saturating_sub(memory.load(Ordering::Relaxed)),
     };
     let ended = || cancel.load(Ordering::Relaxed) || full.load(Ordering::Relaxed);
-    let one = |path: PathBuf, searched: Option<large::SearchedFile>| -> Option<FileResult> {
+    let one = |path: PathBuf, searched: Option<SearchedFile>| -> Option<FileResult> {
         // What was found before the search was cancelled is still reported.
         let over = if searched.is_some() { full.load(Ordering::Relaxed) } else { ended() };
         if over || skip.contains(&path_key(&path)) {
@@ -546,7 +546,7 @@ fn search_file(
     clean: &HashMap<String, u64>,
     allowance: Allowance,
     cancel: &AtomicBool,
-    searched: Option<large::SearchedFile>,
+    searched: Option<SearchedFile>,
 ) -> FileResult {
     let mut out = FileResult { path: path.clone(), ..FileResult::default() };
     let result = (|| -> Result<(), String> {
@@ -634,6 +634,18 @@ struct Position {
     line: u64,
     line_start: u64,
     after_cr: bool,
+}
+
+/// What searching a file in pieces gave, which `large` does on Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct SearchedFile {
+    pieces: Vec<PieceFound>,
+    /// The state of the file before it was read.
+    stamp: Stamp,
+    /// The state of the file at its path right after all of it was searched; None when not all was.
+    after: Option<Stamp>,
+    /// For a replacement, the hash of a file with matches of which all was searched.
+    digest: Option<blake3::Hash>,
 }
 
 /// What one piece of a file gave, its lines' hits numbered from the piece's first.
