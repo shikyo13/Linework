@@ -343,3 +343,33 @@ fn large_files_in_a_folder_are_counted_and_numbered_as_the_editor_does() {
     let legacy = search(&q, &AtomicBool::new(false)).unwrap();
     assert_eq!(legacy.hits.len(), 1, "{:?}", legacy.errors);
 }
+
+#[cfg(windows)]
+#[test]
+fn a_full_list_ends_the_search_of_a_large_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let filler = "a line of this text without the word\n".repeat(150_000);
+    // The matches that fill the list, and the one that shows there are more, are past the first piece. Another is long after them.
+    let text = [&filler, "needle 1\nneedle 2\nneedle 3\nneedle 4\n", &filler, &filler, &filler, "needle 5\n"].concat();
+    assert!(text.len() as u64 > linework_search::turns::LARGE);
+    fs::write(dir.path().join("large.txt"), text).unwrap();
+    let mut q = SearchRequest::new(dir.path().into(), words(&["needle"]));
+    q.max_hits = 3;
+    let report = search(&q, &AtomicBool::new(false)).unwrap();
+    assert!(report.truncated);
+    assert_eq!((report.hits.len(), report.groups[0].matched_lines), (3, 4));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_large_file_emptied_after_it_was_listed_does_not_stop_the_search() {
+    let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let log = elsewhere.path().join("log.txt");
+    fs::write(&log, "a line\n".repeat(3_000_000)).unwrap();
+    // A folder keeps listing the old size when a file is changed by another of its names.
+    fs::hard_link(&log, dir.path().join("log.txt")).unwrap();
+    fs::File::create(&log).unwrap();
+    fs::write(dir.path().join("small.txt"), "needle\n").unwrap();
+    let report = search(&SearchRequest::new(dir.path().into(), words(&["needle"])), &AtomicBool::new(false)).unwrap();
+    assert_eq!((report.hits.len(), report.errors.len()), (1, 0));
+}

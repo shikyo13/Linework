@@ -13,12 +13,12 @@ use crate::{
     input::read_at,
 };
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     io,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Condvar, Mutex, PoisonError,
+        Condvar, Mutex, OnceLock, PoisonError,
     },
 };
 
@@ -86,6 +86,10 @@ pub struct Searched<F, H> {
     pub found: Vec<F>,
     /// What the file holds up to the first piece that was not read.
     pub held: H,
+    /// The state of the file when its first piece was begun; None when none was.
+    pub begun: Option<Metadata>,
+    /// Its state once its last piece had been read; None when not all were.
+    pub done: Option<Metadata>,
 }
 
 /// Adds up what the pieces hold, in the order of the file.
@@ -182,26 +186,48 @@ fn lines_of<'b>(file: &File, len: u64, start: u64, end: u64, buffer: &'b mut Vec
     };
     Ok(Some(Lines { text: &buffer[..to], base, from }))
 }
+
 /// A file while its pieces are searched.
 struct Underway<'f, H> {
     path: &'f PathBuf,
-    size: u64,
     /// The number of its first piece among those of all files.
     first: usize,
+    pieces: usize,
+    /// How many of its pieces are still to be read.
+    unread: AtomicUsize,
+    begun: OnceLock<Metadata>,
+    done: OnceLock<Metadata>,
     /// Closed once nothing more of the file is to be searched.
     tally: Tally<H>,
     failed: AtomicBool,
 }
 
 impl<H: Copy + Default> Underway<'_, H> {
+    /// Its size when its first piece was begun, however much is added to it
+    /// later. The error is that it no longer has as many pieces as it was listed with.
+    fn size(&self, handle: &File) -> Result<u64, ()> {
+        let size = match self.begun.get() {
+            Some(begun) => begun.len(),
+            None => {
+                let now = handle.metadata().map_err(drop)?;
+                self.begun.get_or_init(|| now).len()
+            }
+        };
+        if size.div_ceil(PIECE) as usize == self.pieces { Ok(size) } else { Err(()) }
+    }
+
     /// Searches one piece of this file, which has the number `number`. The error is that it cannot be searched in pieces.
     fn piece<S: Search<Held = H>>(&self, number: usize, piece: usize, search: &S, handle: &File, buffer: &mut Vec<u8>) -> Result<(Option<S::Found>, Next), ()> {
+        let size = self.size(handle)?;
         let start = piece as u64 * PIECE;
         let joined = |before, held| search.joined(before, held);
         let reading = account::begin();
-        let lines = lines_of(handle, self.size, start, (start + PIECE).min(self.size), buffer);
+        let lines = lines_of(handle, size, start, (start + PIECE).min(size), buffer).map_err(drop)?;
         account::end(Step::FileRead, reading);
-        let Some(lines) = lines.map_err(drop)? else {
+        if self.unread.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _ = self.done.set(handle.metadata().map_err(drop)?);
+        }
+        let Some(lines) = lines else {
             self.tally.add(piece, H::default(), joined);
             return Ok((None, Next::RestOfFile));
         };
@@ -218,9 +244,16 @@ impl<H: Copy + Default> Underway<'_, H> {
     }
 }
 
+/// Closes a file that no more pieces are read from.
+fn close(file: File) {
+    let closing = account::begin();
+    drop(file);
+    account::end(Step::FileClose, closing);
+}
+
 /// Searches `files`, given with their sizes, on `threads` threads and returns
-/// what each gave, in their order: None for one that could not be read or
-/// cannot be searched in pieces. Once `stop` is set no further piece is started.
+/// what each gave, in their order: None for one that could not be read, has
+/// another size by now, or cannot be searched in pieces. Once `stop` is set no further piece is started.
 pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &AtomicBool, search: &S) -> Vec<Option<Searched<S::Found, S::Held>>> {
     let mut pieces = 0;
     let underway: Vec<Underway<S::Held>> = files
@@ -228,7 +261,16 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
         .map(|(path, size)| {
             let own = size.div_ceil(PIECE) as usize;
             pieces += own;
-            Underway { path, size: *size, first: pieces - own, tally: Tally::new(own), failed: AtomicBool::new(false) }
+            Underway {
+                path,
+                first: pieces - own,
+                pieces: own,
+                unread: AtomicUsize::new(own),
+                begun: OnceLock::new(),
+                done: OnceLock::new(),
+                tally: Tally::new(own),
+                failed: AtomicBool::new(false),
+            }
         })
         .collect();
     if files.is_empty() {
@@ -251,7 +293,10 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
             let mut one = || {
                 let handle = match open.take() {
                     Some((held, handle)) if held == number => handle,
-                    _ => {
+                    other => {
+                        if let Some((_, handle)) = other {
+                            close(handle);
+                        }
                         let opening = account::begin();
                         let handle = File::open(file.path);
                         account::end(Step::FileOpen, opening);
@@ -276,11 +321,14 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
                 }
             }
         }
+        if let Some((_, handle)) = open {
+            close(handle);
+        }
         found
     };
     let mut parts: Vec<(usize, usize, S::Found)> = Vec::new();
     if S::FIRST_ALONE {
-        parts.extend(crew::run(1, |member| work(member, 1)).into_iter().flatten());
+        parts.extend(crew::run(1, |member| work(member, pieces.min(1))).into_iter().flatten());
     }
     parts.extend(crew::run(threads.min(pieces), |member| work(member, pieces)).into_iter().flatten());
     parts.sort_unstable_by_key(|(piece, ..)| *piece);
@@ -289,7 +337,7 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
         .map(|file| {
             let sums = file.tally.sums.into_inner().unwrap_or_else(PoisonError::into_inner);
             let held = sums.before.last().copied().unwrap_or_default();
-            (!file.failed.into_inner()).then_some(Searched { found: Vec::new(), held })
+            (!file.failed.into_inner()).then_some(Searched { found: Vec::new(), held, begun: file.begun.into_inner(), done: file.done.into_inner() })
         })
         .collect();
     for (_, number, given) in parts {
