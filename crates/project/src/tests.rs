@@ -292,3 +292,54 @@ fn workspace_search_retries_late_1252_and_edits_bomless_utf16_without_duplicate_
     assert_eq!(fs::read(&utf).unwrap(), wide("wide match\r\n"));
     assert_eq!(fs::read(&legacy).unwrap(), bytes);
 }
+
+/// More text than is searched whole, with every kind of line end, and where
+/// the editor finds each `needle` in it: line, column and offset.
+#[cfg(windows)]
+fn large_text() -> (String, Vec<(u64, u64, u64)>) {
+    let (mut text, mut places, mut line) = (String::new(), Vec::new(), 1);
+    while text.len() as u64 <= linework_search::turns::LARGE + (1 << 20) {
+        if line % 40_000 == 7 {
+            places.push((line, 4, (text.len() + "αβ ".len()) as u64));
+            text.push_str("αβ needle");
+        } else {
+            text.push_str("a line of this text without the word");
+        }
+        text.push_str(["\n", "\r\n", "\r", "\r\r\n"][line as usize % 4]);
+        // The last kind ends two lines.
+        line += if line % 4 == 3 { 2 } else { 1 };
+    }
+    (text, places)
+}
+
+#[cfg(windows)]
+#[test]
+fn large_files_in_a_folder_are_counted_and_numbered_as_the_editor_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, places) = large_text();
+    assert!(places.len() > 5);
+    fs::write(dir.path().join("large.txt"), &text).unwrap();
+    // One that turns out not to be UTF-8 only in its last line.
+    fs::write(dir.path().join("legacy.txt"), [text.as_bytes(), b"caf\xe9 needle\n"].concat()).unwrap();
+    let found = |max_hits| {
+        let mut q = SearchRequest::new(dir.path().into(), words(&["-g", "large.txt", "needle"]));
+        q.max_hits = max_hits;
+        search(&q, &AtomicBool::new(false)).unwrap()
+    };
+    let all = found(10_000);
+    assert_eq!(all.hits.iter().map(|h| (h.line, h.column, h.offset)).collect::<Vec<_>>(), places);
+    assert!(all.errors.is_empty() && !all.truncated);
+    let lines = &all.groups[0].lines;
+    assert_eq!(lines.iter().map(|l| l.hits.clone()).collect::<Vec<_>>(), (0..places.len()).map(|i| i..i + 1).collect::<Vec<_>>());
+    // A limit keeps the first matches of the file, whether it is reached in the first piece or a later one.
+    for limit in 1..=places.len() {
+        let few = found(limit);
+        assert!(few.truncated, "{limit}");
+        assert_eq!(few.hits.iter().map(|h| (h.line, h.column, h.offset)).collect::<Vec<_>>(), places[..limit]);
+        assert_eq!(few.groups[0].lines.len(), limit);
+    }
+
+    let q = SearchRequest::new(dir.path().into(), words(&["-g", "legacy.txt", "é needle"]));
+    let legacy = search(&q, &AtomicBool::new(false)).unwrap();
+    assert_eq!(legacy.hits.len(), 1, "{:?}", legacy.errors);
+}

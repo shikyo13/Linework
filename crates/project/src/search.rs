@@ -4,12 +4,16 @@
 //! searched with their unsaved text, files read in the encoding the editor
 //! would open them in, positions as the editor counts lines, and a record of
 //! each file's state so a replacement is applied only to what was previewed.
+#[cfg(windows)]
+mod large;
+
 use crate::change;
 use crate::text::{self, Encoding};
 use linework_search::matcher::{Groups, Syntax, Template};
 use linework_search::plan::Plan;
 use linework_search::searcher::{self, Searcher, Sink};
 use linework_search::settings::Settings;
+use linework_search::turns::{Turns, LARGE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::{self, Read};
@@ -267,6 +271,8 @@ struct Job<'a> {
     template: Option<Template>,
     /// Search whole files: the plan needs it, or `--scope` does.
     whole: bool,
+    /// Lets only so many large files be in memory whole at once.
+    whole_files: Turns,
     /// The folder searched, made absolute, so every path found compares with
     /// the open tabs' paths: a file open in the editor is never written on disk.
     root: PathBuf,
@@ -291,7 +297,8 @@ pub fn search_with_streams<'a>(
     let template = req.replacement.as_deref().filter(|_| !literal).map(Template::new);
     let whole = plan.needs_whole_text() || settings.scope;
     let root = std::path::absolute(&req.root).unwrap_or_else(|_| req.root.clone());
-    let job = Job { req, settings, plan, template, whole, root };
+    let whole_files = Turns::new(settings.threads.unwrap_or(0));
+    let job = Job { req, settings, plan, template, whole, whole_files, root };
     // The places searched: the paths given, below the root, or the root itself.
     let places: Vec<PathBuf> = if paths.is_empty() {
         vec![job.root.clone()]
@@ -434,15 +441,16 @@ fn search_disk(
     let (hits, memory, full) = (AtomicUsize::new(hits_so_far), AtomicUsize::new(memory_so_far), AtomicBool::new(false));
     let failures = Mutex::new(Vec::<FileResult>::new());
     let mut files = Vec::new();
-    let one = |path: PathBuf| -> Option<FileResult> {
-        if cancel.load(Ordering::Relaxed) || full.load(Ordering::Relaxed) || skip.contains(&path_key(&path)) {
+    let allowance = || Allowance {
+        hits: req.max_hits.saturating_sub(hits.load(Ordering::Relaxed)),
+        memory: RESULT_MEMORY.saturating_sub(memory.load(Ordering::Relaxed)),
+    };
+    let ended = || cancel.load(Ordering::Relaxed) || full.load(Ordering::Relaxed);
+    let one = |path: PathBuf, searched: Option<(Stamp, Vec<PieceFound>)>| -> Option<FileResult> {
+        if ended() || skip.contains(&path_key(&path)) {
             return None;
         }
-        let allowance = Allowance {
-            hits: req.max_hits.saturating_sub(hits.load(Ordering::Relaxed)),
-            memory: RESULT_MEMORY.saturating_sub(memory.load(Ordering::Relaxed)),
-        };
-        let file = search_file(job, path, clean, allowance, cancel);
+        let file = search_file(job, path, clean, allowance(), cancel, searched);
         let total = hits.fetch_add(file.hits.len(), Ordering::Relaxed) + file.hits.len();
         let used = memory.fetch_add(file.memory, Ordering::Relaxed) + file.memory;
         if total >= req.max_hits || used > RESULT_MEMORY || file.truncated {
@@ -452,7 +460,7 @@ fn search_disk(
     };
     for place in places {
         if place.is_file() {
-            files.extend(one(place.clone()));
+            files.extend(one(place.clone(), None));
             continue;
         }
         if !place.is_dir() {
@@ -478,13 +486,36 @@ fn search_disk(
                 ..job.plan.walk_options(&job.settings).reading()
             };
             let separator = std::path::MAIN_SEPARATOR_STR;
+            let cut = !job.whole && job.plan.lines_stand_alone();
+            let left = Mutex::new(Vec::<large::LargeFile>::new());
             let lists = linework_search::walk::walk(place, options, Vec::<FileResult>::new, |done, found| {
-                if let Some(file) = one(place.join(found.path.replace('/', separator))) {
-                    done.push(file);
+                let path = place.join(found.path.replace('/', separator));
+                if cut && found.size > LARGE && !ended() && !skip.contains(&path_key(&path)) {
+                    if let Some(file) = large::LargeFile::at(&path) {
+                        left.lock().unwrap_or_else(|e| e.into_inner()).push(file);
+                        return;
+                    }
                 }
+                done.extend(one(path, None));
             })
             .map_err(|e| e.to_string())?;
             files.extend(lists.into_iter().flatten());
+            let left = left.into_inner().unwrap_or_else(|e| e.into_inner());
+            if !left.is_empty() && !ended() {
+                let found = large::search(job, &left, allowance(), cancel);
+                // The files that could not be cut are read here, several at a time.
+                let threads = job.settings.threads.unwrap_or_else(linework_search::crew::working_threads).min(left.len());
+                let left = Mutex::new(left.into_iter().zip(found));
+                let next = || left.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let lists = linework_search::crew::run(threads, |_| {
+                    let mut done = Vec::new();
+                    while let Some((file, found)) = next() {
+                        done.extend(one(file.path, found.map(|found| (file.stamp, found))));
+                    }
+                    done
+                });
+                files.extend(lists.into_iter().flatten());
+            }
         }
     }
     files.extend(failures.into_inner().unwrap_or_default());
@@ -497,29 +528,53 @@ fn search_disk(
 
 /// Searches one file on disk as the editor reads it: its encoding found from
 /// its first bytes, Windows 1252 when it turns out not to be UTF-8, and a check
-/// that it did not change while it was read.
-fn search_file(job: &Job, path: PathBuf, clean: &HashMap<String, u64>, allowance: Allowance, cancel: &AtomicBool) -> FileResult {
+/// that it did not change while it was read. A file already searched in pieces
+/// comes with its state from before that and what they gave.
+fn search_file(
+    job: &Job,
+    path: PathBuf,
+    clean: &HashMap<String, u64>,
+    allowance: Allowance,
+    cancel: &AtomicBool,
+    searched: Option<(Stamp, Vec<PieceFound>)>,
+) -> FileResult {
     let mut out = FileResult { path: path.clone(), ..FileResult::default() };
     let result = (|| -> Result<(), String> {
-        let stamp: Stamp = fs::metadata(&path).map_err(|e| e.to_string())?.into();
-        let (reader, mut enc, bom) = match text::open_text(&path) {
-            Ok(r) => r,
-            Err(e) if e.kind() == io::ErrorKind::InvalidData && e.to_string() == "binary file" => {
-                out.binary = true;
-                return Ok(());
-            }
-            Err(e) => return Err(e.to_string()),
+        let (stamp, pieces) = match searched {
+            Some((stamp, pieces)) => (stamp, Some(pieces)),
+            None => (fs::metadata(&path).map_err(|e| e.to_string())?.into(), None),
         };
-        out.scanned = true;
         let mut file = FileScan::new(job, &path, allowance, cancel);
-        let mut scanned = file.read(reader);
-        if enc == Encoding::Utf8 && bom == 0 && scanned.as_ref().err().map(String::as_str) == Some(NOT_UTF8) {
-            enc = Encoding::Windows1252;
-            let (reader, _, _) = text::reader_as(fs::File::open(&path).map_err(|e| e.to_string())?, enc, 0).map_err(|e| e.to_string())?;
-            file = FileScan::new(job, &path, allowance, cancel);
-            scanned = file.read(reader);
+        file.add_pieces(pieces.unwrap_or_default());
+        // The rest of the file, which is all of it when it was not searched in pieces.
+        let from = file.position.offset;
+        out.scanned = from > 0;
+        if from == 0 || from < stamp.len && !file.truncated {
+            let opened = if from == 0 {
+                text::open_text(&path)
+            } else {
+                // Only UTF-8 text without a mark is searched in pieces.
+                fs::File::open(&path).and_then(|file| text::reader_as(file, Encoding::Utf8, from as usize))
+            };
+            let (reader, mut enc, start) = match opened {
+                Ok(r) => r,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData && e.to_string() == "binary file" => {
+                    out.binary = true;
+                    return Ok(());
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            out.scanned = true;
+            let _turn = (job.whole && stamp.len > LARGE).then(|| job.whole_files.wait());
+            let mut scanned = file.read(reader);
+            if enc == Encoding::Utf8 && start as u64 == from && scanned.as_ref().err().map(String::as_str) == Some(NOT_UTF8) {
+                enc = Encoding::Windows1252;
+                let (reader, _, _) = text::reader_as(fs::File::open(&path).map_err(|e| e.to_string())?, enc, 0).map_err(|e| e.to_string())?;
+                file = FileScan::new(job, &path, allowance, cancel);
+                scanned = file.read(reader);
+            }
+            scanned?;
         }
-        scanned?;
         out.truncated = file.truncated;
         out.memory = file.memory;
         if let Some(group) = file.finish(None, 0) {
@@ -549,7 +604,7 @@ fn search_file(job: &Job, path: PathBuf, clean: &HashMap<String, u64>, allowance
 }
 
 /// What may still be added to the results.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Allowance {
     hits: usize,
     memory: usize,
@@ -565,6 +620,20 @@ struct Position {
     line: u64,
     line_start: u64,
     after_cr: bool,
+}
+
+/// What one piece of a file gave, its lines' hits numbered from the piece's first.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct PieceFound {
+    /// Where the piece starts, and where the search stands after it.
+    start: u64,
+    end: Position,
+    hits: Vec<Hit>,
+    lines: Vec<ResultLine>,
+    matched_lines: usize,
+    memory: usize,
+    /// How much it might find, when that ended the search of the piece.
+    filled: Option<Allowance>,
 }
 
 /// One file being searched: what it found so far and where it has counted to.
@@ -600,7 +669,8 @@ impl<'j> FileScan<'j> {
     }
 
     /// Reads and searches the text from `reader`: whole when the plan needs
-    /// it, otherwise a block at a time with the lines context may need kept.
+    /// it, otherwise a block at a time with the lines context may need kept,
+    /// from the line where the search stands.
     fn read(&mut self, mut reader: impl Read) -> Result<(), String> {
         let job = self.job;
         let plan = &job.plan;
@@ -620,10 +690,10 @@ impl<'j> FileScan<'j> {
             self.add_scopes(&text);
             return Ok(());
         }
-        let mut searcher: Searcher = plan.searcher(None);
+        let mut searcher: Searcher = plan.searcher(None).starting_at(self.position.offset, self.position.line - 1);
         let line_end = plan.query.line_end();
         let mut buf: Vec<u8> = Vec::with_capacity(BLOCK * 2);
-        let (mut base, mut searched, mut checked, mut ended) = (0u64, 0usize, 0usize, false);
+        let (mut base, mut searched, mut checked, mut ended) = (self.position.offset, 0usize, 0usize, false);
         // Set when what was read holds no line end past what was searched: read on, past a block.
         let mut grow = false;
         while !ended && !searcher.done() && !self.stopped() {
@@ -662,6 +732,32 @@ impl<'j> FileScan<'j> {
             checked -= keep;
         }
         Ok(())
+    }
+
+    /// Takes in what the pieces of the file gave, in their order, up to one
+    /// that was left out or holds more than may be added.
+    fn add_pieces(&mut self, pieces: Vec<PieceFound>) {
+        for mut piece in pieces {
+            // A piece that filled what may be found is the end of the search only when nothing was found before it.
+            let full = match piece.filled {
+                Some(allowed) => self.hits.is_empty() && self.memory == 0 && allowed == self.allowance,
+                None => false,
+            };
+            let more = self.hits.len() + piece.hits.len() > self.allowance.hits || self.memory + piece.memory > self.allowance.memory;
+            if piece.start != self.position.offset || !full && (piece.filled.is_some() || more) {
+                break;
+            }
+            let before = self.hits.len();
+            for line in &mut piece.lines {
+                line.hits = line.hits.start + before..line.hits.end + before;
+            }
+            self.hits.append(&mut piece.hits);
+            self.lines.append(&mut piece.lines);
+            self.matched_lines += piece.matched_lines;
+            self.memory += piece.memory;
+            self.position = piece.end;
+            self.truncated = full;
+        }
     }
 
     fn stopped(&self) -> bool {
