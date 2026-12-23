@@ -58,7 +58,7 @@ Both programs with the same antivirus settings, output piped, medians of 5 to 7 
 | 10 GB log, any case | 4.63 to 5.10 s | 0.51 s |
 | 10 GB log, all 84,139 matching lines numbered | 1.88 s | 0.57 s |
 
-`lw` produces byte-identical output and exit codes to ripgrep in all 241 compared command lines.
+`lw` produces byte-identical output and exit codes to ripgrep in all 248 compared command lines.
 Regular expressions that match most lines of a very large file are searched on several threads too:
 counting `^2026` on the 10 GB log takes `lw` 2.05 s and ripgrep 7.18 s.
 
@@ -66,17 +66,21 @@ counting `^2026` on the 10 GB log takes `lw` 2.05 s and ripgrep 7.18 s.
 
 Text files over 16 MiB that a folder search comes across are cut at line ends into pieces of about
 4 MiB, which all threads share. Before, one thread read such a file whole and searched it alone.
-Medians of 3 to 25 runs, taken in turns with the version before, while other programs kept 6 to 11 of
+Medians of 3 to 25 runs, taken in turns with the version before, while other programs kept 8 to 14 of
 the 16 processors busy.
 
 | Search of a folder | Before | After |
 |-|-|-|
-| One 3 GB log, text that is nowhere | 1.23 s | 0.33 s |
-| The same, not in the file cache | 1.70 s | 0.44 s |
-| The same, counting `^2026`, which most lines match | 3.51 s | 0.66 s |
-| 16 files of 17 to 20 MB, counting a common word | 0.132 s | 0.067 s |
-| The same files, text that is nowhere | 0.059 s | 0.057 s |
-| Memory for the 3 GB log | 3,226 MB | 60 MB |
+| One 3 GB log, text that is nowhere | 1.51 s | 0.26 s |
+| The same, not in the file cache | 1.84 s | 0.43 s |
+| The same, counting `^2026`, which most lines match | 3.86 s | 0.57 s |
+| 15 files of 18 to 21 MB, counting a common word | 0.181 s | 0.080 s |
+| The same files, text that is nowhere | 0.065 s | 0.060 s |
+| Memory for the 3 GB log when little of it is printed | 3,229 MB | 61 MB |
+
+What is printed is still gathered in memory first. With `-j1` a single file gains as well (3 GB log
+0.48 of the time), but a folder of many files just over 16 MiB in which nothing is found takes about a
+tenth longer than before.
 
 A line can only be numbered once the lines before it are counted, so each thread first counts the
 lines of its piece, then waits for the pieces before it to be counted, then searches. The same order
@@ -91,6 +95,18 @@ The editor's Find in folder now runs on `lw`'s engine:
 | 29,498 files | 1.7 to 1.9 s | 0.32 to 0.47 s |
 | 13 GB project | 5.9 to 6.6 s | 1.2 to 1.3 s |
 | 32 GB project | 20 to 21 s | 4.7 to 4.8 s |
+
+It searches large files in pieces too. A piece is also checked to be UTF-8, and its lines are counted
+as the editor counts them; when the list of results is full, the search goes on from the last piece
+there is room for, so the same matches are kept. Medians of 5 to 11 runs, nearly all processors in use by
+other programs:
+
+| Search of a folder in the editor | Before | After |
+|-|-|-|
+| One 3 GB log, text that is nowhere | 1.06 s | 0.24 s |
+| The same, a number whose first 10,000 matches fill the list | 0.090 s | 0.037 s |
+| The same, `^2026`, which fills the list at once | 0.023 s | 0.027 s |
+| 15 files of 18 to 21 MB, text that is nowhere | 0.204 s | 0.072 s |
 
 ## Where the time goes
 
@@ -113,7 +129,8 @@ These apply to any Windows program that reads many files or very large ones.
 | Read a large file's beginning, and the rest only if it is text | A 32 GB project went from 3.1 s to 1.3 s |
 | Count line numbers in the same pass as the search | Looking up each match's line afterwards re-read 5.4 GB: 1.73 s became 0.55 s |
 | Do not start background work a command does not need | A line count running beside a search nearly doubled it |
-| Read with more threads than the processors can run | 15,306 files that were not in the file cache: 0.32 s with 12 threads, 0.15 s with 48, no gain from more; files in the cache are searched as fast as before |
+| Read with more threads than the processors can run | 15,306 files that were not in the file cache: 0.32 s with 12 threads, 0.15 to 0.18 s with 48, no gain from more. Another folder, of 61,838 files, gained only 1.1 to 1.5 times. Files in the cache are searched as fast as before |
+| Do not clear a buffer before reading into it | Clearing 4 MiB before each read took about a seventh of the time of a search on one thread |
 | Start the threads beyond the first dozen one after another, each once the one before has found work | Starting 48 at once made a search of 127 files 15% slower; started this way they cost nothing measurable |
 | Avoid NTFS transactions for small saves | Committing one discards all of the file's cached pages, so the next read of a 10 GB file took 430 to 790 ms |
 
