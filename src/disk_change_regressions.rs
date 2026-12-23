@@ -83,6 +83,13 @@ fn clean_tab_keeps_its_place(app: &mut App, dir: &Path) {
     app.apply_history(i, app.active, true);
     app.drain_edits();
     assert!(!app.buffers[i].dirty);
+    // Enter puts in the line ending that the file has now.
+    fs::write(&path, new.replace('\n', "\r\n")).unwrap();
+    until(app, "the line endings are changed", shows(id, &new.replace('\n', "\r\n")));
+    assert_eq!(app.edit().send(sn::SCI_GETEOLMODE, 0, 0), 0);
+    fs::write(&path, &new).unwrap();
+    until(app, "they are changed back", shows(id, &new));
+    assert_eq!(app.edit().send(sn::SCI_GETEOLMODE, 0, 0), 2);
     // The line with the caret changed itself: same line, same column.
     put(app, app.active, &new, "500");
     let changed = new.replacen("line 500\n", "LINE 500 is longer now\n", 1);
@@ -164,6 +171,15 @@ fn replaced_deleted_and_growing(app: &mut App, dir: &Path) {
     writer.join().unwrap();
     let all = fs::read_to_string(&path).unwrap();
     until(app, "the finished file is shown", shows(id, &all));
+    // The name of a file in a linked folder is not the one that Windows finds behind it.
+    let link = dir.join("linked");
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(dir).output().unwrap();
+    assert!(made.status.success());
+    let linked = fixture(app, &link.join("behind.txt"), "one\n");
+    fs::write(dir.join("behind.txt"), "two\n").unwrap();
+    until(app, "the linked file is shown", |app| app.buffer_text(linked) == "two\n");
+    app.remove(linked);
+    fs::remove_dir(&link).unwrap();
     // Saving is no change from outside.
     append(app, i, "saved");
     app.command("save");
@@ -209,14 +225,12 @@ fn both_panes_and_hidden_tabs(app: &mut App, dir: &Path) {
 fn encodings_and_very_large_files(app: &mut App, dir: &Path) {
     // Latin letters say nothing about which encoding was chosen for the file.
     let path = dir.join("chosen.txt");
-    fs::write(&path, b"caf\x82\n").unwrap();
-
-
     let i = fixture(app, &path, "x");
     let id = app.buffers[i].id;
     fs::write(&path, b"caf\x82\n").unwrap();
-    let rev = app.buffers[i].rev;
-    app.worker(Worker::Recoded(id, rev, Document::open_as(&path, "cp437").map_err(|e| e.to_string())));
+    let (rev, old) = (app.buffers[i].rev, app.buffers[i].doc.clone());
+    let new = Document::open_as(&path, "cp437").unwrap();
+    app.worker(Worker::Recoded(id, rev, Ok(Reread { path: path.clone(), old, new, changes: None })));
     assert!(shows(id, "café\n")(app));
     fs::write(&path, b"caf\x82 cr\x8ame\n").unwrap();
     until(app, "the chosen encoding is kept", shows(id, "café crème\n"));
@@ -230,8 +244,27 @@ fn encodings_and_very_large_files(app: &mut App, dir: &Path) {
     fs::write(&path, &big).unwrap();
     until(app, "the file is paged", |app| app.buffers[i].large);
     assert_eq!(app.buffers[i].doc.len(), big.len() as u64);
-    fs::write(&path, format!("{big}end\n")).unwrap();
-    until(app, "the new end is there", |app| app.buffers[i].doc.len() == big.len() as u64 + 4);
+    // Reading near the caret or away from it, in the middle and at the end.
+    let mut grown = big.len();
+    for (at, down) in [(big.len() / 2, 0), (big.len() / 2, 900), (big.len(), 0)] {
+        app.go(at as u64 / 64 * 64, 0);
+        let e = &app.editors[app.active];
+        let caret = e.caret();
+        e.set_selection(caret - 20, caret);
+        let line = e.send(LINEFROMPOSITION, caret, 0) + down;
+        e.send(SETFIRSTVISIBLELINE, line as usize, 0);
+        let place = |app: &App| {
+            let (p, e) = (app.active, app.edit());
+            let first = e.send(DOCLINEFROMVISIBLE, e.send(GETFIRSTVISIBLELINE, 0, 0) as usize, 0);
+            let (a, b) = e.selection();
+            [e.send(POSITIONFROMLINE, first as usize, 0) as usize, a, b].map(|at| events::point(p, at as u64))
+        };
+        let before = place(app);
+        std::io::Write::write_all(&mut OpenOptions::new().append(true).open(&path).unwrap(), b"end\n").unwrap();
+        grown += 4;
+        until(app, "the new end is there", |app| app.buffers[i].doc.len() == grown as u64);
+        assert_eq!(place(app), before);
+    }
     fs::write(&path, "small again\n").unwrap();
     until(app, "the file is small", |app| !app.buffers[i].large);
     assert!(shows(id, "small again\n")(app));

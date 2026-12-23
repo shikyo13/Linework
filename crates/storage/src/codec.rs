@@ -305,6 +305,22 @@ impl Codec {
     pub fn native(self) -> bool {
         matches!(self, Self::Utf8 | Self::Bom)
     }
+    /// Whether text that was in this encoding is Unicode now: it says so in a mark at its start,
+    /// or it is UTF-8 and would make no sense in this encoding.
+    pub fn left_for_unicode(self, text: &[u8]) -> bool {
+        if self == Self::Hex {
+            return false;
+        }
+        if [Self::Bom, Self::Utf16Le, Self::Utf16Be].iter().any(|c| text.starts_with(c.bom())) {
+            return true;
+        }
+        // A character may be cut off at the end of the part that was read.
+        let utf8 = std::str::from_utf8(text).map_or_else(|e| e.error_len().is_none(), |_| true);
+        utf8 && match self {
+            Self::Utf16Le | Self::Utf16Be => !text.contains(&0),
+            _ => !text.is_ascii(),
+        }
+    }
     pub fn decode(self, mut file: File, prefix: &[u8]) -> io::Result<(File, [u8; 32])> {
         file.seek(SeekFrom::Start(prefix.len() as u64))?;
         let mut digest = crate::hash::Hasher::new();

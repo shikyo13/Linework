@@ -1270,10 +1270,12 @@ impl App {
             let Some(path) = self.buffers[i].path.clone() else {
                 return;
             };
-            let (id, rev) = (self.buffers[i].id, self.buffers[i].rev);
+            let (id, rev, old) = (self.buffers[i].id, self.buffers[i].rev, self.buffers[i].doc.clone());
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let r = Document::open_as(&path, &enc).map_err(|e| e.to_string());
+                let r = Document::open_as(&path, &enc)
+                    .map(|new| Reread { path, old, new, changes: None })
+                    .map_err(|e| e.to_string());
                 let _ = tx.send(Worker::Recoded(id, rev, r));
             });
             return;

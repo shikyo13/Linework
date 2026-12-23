@@ -86,7 +86,11 @@ impl Buffer {
         })
     }
     fn watched(&self) -> bool {
-        self.path.is_some() && !self.saving && !self.follow && self.preparing.is_none() && !self.on_disk.reading
+        self.path.is_some() && !self.saving && !self.follow && !self.editing() && !self.on_disk.reading
+    }
+    /// Text was typed that a very large file does not hold yet, so the buffer does not count as edited.
+    fn editing(&self) -> bool {
+        self.preparing.is_some() || global_edit::pending(self.id)
     }
 }
 impl App {
@@ -181,7 +185,13 @@ impl App {
         let Some(i) = self.idx(id) else { return };
         let b = &mut self.buffers[i];
         b.on_disk.reading = false;
-        if b.rev != rev || b.saving || b.follow || (b.dirty && !asked) {
+        if b.rev != rev || b.saving || b.follow || (!asked && (b.dirty || self.playing)) {
+            return;
+        }
+        if b.editing() {
+            if asked {
+                self.notice("An edit is still being made. Reload again once it is done.");
+            }
             return;
         }
         let shown = self.assigned.contains(&Some(id));
@@ -207,8 +217,8 @@ impl App {
     /// Make a buffer what its file is now.
     pub(super) fn take_over(&mut self, i: usize, new: Reread) -> io::Result<()> {
         let id = self.buffers[i].id;
-        if self.buffers[i].path.as_deref().map(state::key) != new.new.path().map(state::key) {
-            return Err(io::Error::other("The file has another name now. Open it again."));
+        if self.buffers[i].path.as_ref() != Some(&new.path) {
+            return Err(io::Error::other("The tab has another file now. Reload it again."));
         }
         let sample = new.new.read(0, new.new.len().min(8192) as usize)?;
         let language = if self.buffers[i].manual {
@@ -222,7 +232,9 @@ impl App {
         let panes = [0, 1].map(|p| {
             (self.assigned[p] == Some(id)).then(|| {
                 let editor = &self.editors[p];
-                (TabView::capture(editor, p, rev), editor.selections())
+                let view = TabView::capture(editor, p, rev);
+                let top = events::point(p, editor.send(POSITIONFROMLINE, view.top_line, 0).max(0) as u64);
+                (view, top, editor.selections())
             })
         });
         let undo = self.buffers[i].on_disk.undo + new.size();
@@ -267,11 +279,14 @@ impl App {
         b.native = native;
         b.large = large;
         for (p, pane) in panes.into_iter().enumerate() {
-            let Some((mut view, selections)) = pane else { continue };
+            let Some((mut view, top, selections)) = pane else { continue };
+            let places = selections.first().map(|&(a, b)| [a, b].map(|at| events::point(p, at as u64)));
             view.carry(rev, &new);
             self.editors[p].document_changed_outside_view(0);
             if edited {
                 self.show_edited(p, i, &selections, &new);
+            } else if let Some(places) = places.filter(|_| large && view.binding.large) {
+                self.show_page(p, i, &mut view, new.position(top), places.map(|at| new.position(at)));
             } else {
                 self.bind(p, i, view.caret);
             }
@@ -329,6 +344,23 @@ impl App {
         });
         Ok(handle)
     }
+    /// Show the part of a very large document that starts at `top`, with the selection if the same part
+    /// of the document can hold both.
+    fn show_page(&mut self, p: usize, i: usize, view: &mut TabView, top: u64, [anchor, caret]: [u64; 2]) {
+        for at in [top, view.binding.base + PAGE as u64 / 3] {
+            self.bind(p, i, at.min(self.buffers[i].doc.len()));
+            let e = &self.editors[p];
+            let page = events::point(p, 0)..=events::point(p, e.len() as u64);
+            if [top, anchor, caret].iter().all(|at| page.contains(at)) {
+                let [top, anchor, caret] = [top, anchor, caret].map(|at| events::offset(p, at) as usize);
+                quiet(|| e.set_selection(anchor, caret));
+                view.binding = events::binding(p);
+                view.top_line = e.send(LINEFROMPOSITION, top, 0).max(0) as usize;
+                return;
+            }
+        }
+        self.bind(p, i, view.caret);
+    }
     /// Bring a pane in line with a document that was changed in place beneath it.
     fn show_edited(&self, p: usize, i: usize, selections: &[(usize, usize)], new: &Reread) {
         let b = &self.buffers[i];
@@ -339,6 +371,7 @@ impl App {
                 e.set_language(&b.lang);
                 self.indentation(p, &b.lang);
             }
+            e.send(SETEOLMODE, eol_mode(&b.doc), 0);
             e.refresh_margins();
             // The editor moves its selections with the text. It cannot know where in a replaced part they belong.
             if let [(anchor, caret)] = selections {

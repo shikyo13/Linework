@@ -690,6 +690,8 @@ impl Document {
             }
             let opened = (|| -> io::Result<Document> {
                 let mut fresh = Self::open_as(p, &h.saved_encoding)?;
+                // The draft names the encoding, not the user.
+                fresh.codec_chosen = false;
                 if fresh.stamp != h.stamp {
                     return Err(invalid("The original has changed"));
                 }
