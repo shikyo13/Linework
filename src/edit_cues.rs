@@ -398,6 +398,7 @@ impl App {
                     self.document_preview.mark_update();
                 }
             }
+            Signal::EffectsPanel(open) => self.document_preview.effects_open = open,
             Signal::Focus => {
                 if self.current().is_some() {
                     focus(self.edit().hwnd());
@@ -556,6 +557,7 @@ impl App {
         }
         let Some(i) = self.current() else { return };
         let done = match id {
+            "previewpanel" => self.document_preview.toggle_effects(),
             "previewshow" => self.document_preview.show_edit(),
             "previewsync" => {
                 let (id, rev) = (self.buffers[i].id, self.buffers[i].rev);
@@ -572,8 +574,8 @@ impl App {
             });
         }
     }
-    /// The same settings as the Edit cue button in the preview header, for
-    /// the keyboard and for when the preview is closed.
+    /// The settings behind the Effects button in the tab bar, for the keyboard
+    /// and for when the preview is closed.
     fn preview_cue_settings(&mut self) {
         let now = self.prefs.preview_cues.checked();
         let Some((values, checks)) = forms::form(

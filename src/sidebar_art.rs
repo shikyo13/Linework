@@ -25,7 +25,7 @@ pub(crate) struct Art {
 
 impl Art {
     pub(crate) fn tab_reserve(&self) -> i32 {
-        super::tab_reserve(self.frame.can_preview)
+        self.frame.tab_reserve()
     }
     pub(crate) fn caps(&self, height: i32) -> Vec<(i32, i32, i32)> {
         let mut rows = vec![(HEAD, HEAD + 44, 44)];

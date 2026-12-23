@@ -1,7 +1,7 @@
 # Try the preview effects
 
-Open the preview with Ctrl+Shift+V. The **Effects** button at its top right
-has a switch for everything below.
+Open the preview with Ctrl+Shift+V. The **Effects** button, which then stands
+beside **Preview** in the tab strip, has a switch for everything below.
 
 ## Typing
 

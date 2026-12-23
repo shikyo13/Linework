@@ -85,8 +85,10 @@ pub(crate) struct EditMark {
 pub(crate) enum Signal {
     /// Rendered text was clicked: move the source caret, selecting `len` bytes.
     Jump { id: u64, rev: u64, at: u64, len: u64 },
-    /// The controls in the preview header changed.
+    /// The controls in the effects panel changed.
     Cues(PreviewCues),
+    /// The effects panel was opened or closed.
+    EffectsPanel(bool),
     /// Keyboard focus should return to the source.
     Focus,
     /// A shortcut was pressed while the preview had the keyboard.
@@ -540,6 +542,7 @@ pub(crate) struct Pane {
     requested: Option<Key>,
     visible: bool,
     needs_update: bool,
+    pub(crate) effects_open: bool,
     /// Newest located edit of any buffer.
     mark: Option<EditMark>,
     serial: u64,
@@ -600,6 +603,10 @@ impl Pane {
     /// True while the pane is open on a document.
     pub(crate) fn is_open(&self) -> bool {
         self.visible && self.web.is_some()
+    }
+    /// Open or close the panel of effects in the page.
+    pub(crate) fn toggle_effects(&self) -> bool {
+        self.web.as_ref().is_some_and(|view| view.run("effects()") && view.focus())
     }
     /// Scroll the preview to the newest edit and replay its cue.
     pub(crate) fn show_edit(&self) -> bool {
@@ -687,7 +694,7 @@ pub(crate) fn divider_offset(host: H, x: i32, y: i32) -> Option<i32> {
             (&mut r as *mut RECT).cast(),
             2,
         );
-        (x >= r.left - size(host, 6).max(1) && x < r.left && y >= r.top && y < r.bottom)
+        (x >= r.left - size(host, 6).max(1) && x < r.left + web::edge(host) && y >= r.top && y < r.bottom)
             .then_some(r.left - x)
     }
 }
@@ -695,6 +702,11 @@ impl App {
     pub(crate) fn preview_kind(&self) -> Option<Kind> {
         let b = &self.buffers[self.current()?];
         kind(&b.name, &b.lang)
+    }
+    /// Whether the effects panel is open, while a preview that has effects is shown.
+    pub(crate) fn preview_effects(&self) -> Option<bool> {
+        (self.prefs.document_preview && self.preview_kind() == Some(Kind::Markdown))
+            .then_some(self.document_preview.effects_open)
     }
     pub(crate) fn update_preview(&mut self) {
         if !self.document_preview.visible {

@@ -939,7 +939,7 @@
     S.span = t ? {top: t.box.top + win.scrollY, bottom: t.box.bottom + win.scrollY} : null;
     return t;
   }
-  const panel = $("cue-panel"), toggle = $("cue-toggle"), jump = $("show-edit");
+  const panel = $("cue-panel"), jump = $("show-edit");
   /** Offer the newest edit when it is above or below the reading view. */
   function sync() {
     const e = S.edit, o = S.opts, win = frame.contentWindow;
@@ -1108,9 +1108,10 @@
     if (lead + trail < token.length) { a += lead; b -= trail; }
     post({t: "jump", view: S.view, rev: S.rev, at: h.s + bytes8(text, a), len: bytes8(text.slice(a, b), b - a)});
   }
+  /** Show or hide the panel of effects. Its button is the host's, which is told. */
   function openPanel(open) {
     panel.hidden = !open;
-    toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    post({t: "effects", open});
     if (open) (panel.querySelector("input:checked") || panel.querySelector("input")).focus();
   }
   function onDown(ev) {
@@ -1124,8 +1125,8 @@
     if (ev.key !== "Escape" || ev.defaultPrevented) return;
     ev.preventDefault();
     if (P.kind) hidePeek();
-    if (!panel.hidden) { openPanel(false); toggle.focus(); }
-    else post({t: "focus"});
+    if (!panel.hidden) openPanel(false);
+    post({t: "focus"});
   }
   function onResize(ev) {
     // The text has moved under the cue. The button keeps offering the edit.
@@ -1174,7 +1175,7 @@
     win.addEventListener("resize", onResize);
   }
 
-  // ---- the controls in the preview header ----
+  // ---- the panel of effects ----
   const EXTRAS = ["ink", "echo", "ghosts", "peek", "mirror", "follow", "tasks"];
   /** Bring what is on the page in line with settings that just changed. */
   function settle_opts() {
@@ -1246,7 +1247,11 @@
     }
     return true;
   }
-  toggle.addEventListener("click", () => openPanel(panel.hidden));
+  function effects() {
+    openPanel(panel.hidden);
+    if (panel.hidden) post({t: "focus"});
+    return true;
+  }
   jump.addEventListener("click", ev => {
     show();
     // After a pointer press, typing continues in the source.
@@ -1254,7 +1259,7 @@
   });
   document.addEventListener("keydown", onKey);
   document.addEventListener("mousedown", ev => {
-    if (!panel.hidden && !panel.contains(ev.target) && ev.target !== toggle) openPanel(false);
+    if (!panel.hidden && !panel.contains(ev.target)) openPanel(false);
   });
   panel.addEventListener("input", () => {
     S.opts = collect();
@@ -1279,7 +1284,6 @@
     const light = !!p.light;
     document.documentElement.classList.toggle("light", light);
     d.documentElement.classList.toggle("light", light);
-    $("format").textContent = p.kind;
     if (!d.head.firstElementChild || !d.head.firstElementChild.nextElementSibling) {
       d.head.append(d.importNode($("reading").content, true), slotRules(d));
     }
@@ -1302,8 +1306,7 @@
     patch(root, out, same, win);
     if (S.view !== p.view) S.followed = -1;
     S.view = p.view; S.rev = p.rev; S.mapped = mapped;
-    toggle.hidden = !(S.live && mapped);
-    if (toggle.hidden && !panel.hidden) openPanel(false);
+    if (p.kind !== "Markdown" && !panel.hidden) openPanel(false);
     if (P.kind && (!P.el || !P.el.isConnected)) hidePeek();
     paint(mapped && Array.isArray(p.marks) ? p.marks : [], root, win);
     // An edit plays once. Drawing the same page again (a theme change, a
@@ -1329,5 +1332,5 @@
     return true;
   }
 
-  window.__lw = {render, options, show, rest, reveal, where, track, peeked};
+  window.__lw = {render, options, effects, show, rest, reveal, where, track, peeked};
 })();

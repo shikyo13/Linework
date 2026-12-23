@@ -38,6 +38,8 @@ pub struct Frame {
     pub preview: bool,
     pub can_preview: bool,
     pub document_preview: bool,
+    /// The preview has effects to choose, and whether their panel is open.
+    pub preview_effects: Option<bool>,
     pub report: String,
     /// The sidebar's search view shows the search panel.
     pub search_panel: bool,
@@ -48,6 +50,12 @@ pub struct Frame {
     pub sorted: bool,
     /// The bar about a long run of zero bytes in the active pane, and whether its ends are known.
     pub zeros: Option<(String, bool)>,
+}
+
+impl Frame {
+    pub fn tab_reserve(&self) -> i32 {
+        tab_reserve(self.can_preview, self.preview_effects.is_some())
+    }
 }
 
 /// The height of the bar about a long run of zero bytes.
@@ -137,7 +145,11 @@ pub const TABS: i32 = 41;
 pub const FOOT: i32 = 29;
 pub const RAIL: i32 = 48;
 pub const ROW: i32 = 29;
-pub fn tab_reserve(preview: bool) -> i32 { if preview { 183 } else { 99 } }
+/// The room at the right end of the tab bar for its buttons: new file and split always, Preview for
+/// a file that has one, and Effects beside it.
+pub fn tab_reserve(preview: bool, effects: bool) -> i32 {
+    99 + if preview { 84 } else { 0 } + if effects { 84 } else { 0 }
+}
 const OPEN_Y: i32 = HEAD + 78;
 pub fn list_y(side: u8, folder: bool, tabs: usize, caption: bool, panel: Option<bool>) -> i32 {
     if let (2, Some(more)) = (side, panel) {
@@ -543,7 +555,7 @@ impl Shell<'_> {
         }
         for (i, (name, dirty)) in f.tabs.iter().enumerate().skip(f.first_tab) {
             let width = tab_width(name);
-            if x + width > w - tab_reserve(f.can_preview) && i > f.first_tab {
+            if x + width > w - f.tab_reserve() && i > f.first_tab {
                 self.icon(
                     x,
                     HEAD + 5,
@@ -603,6 +615,9 @@ impl Shell<'_> {
                 10,
             );
             x += width;
+        }
+        if let Some(open) = f.preview_effects {
+            self.button(w - 245, HEAD + 6, 76, 28, "Effects", "previewpanel", open);
         }
         if f.can_preview {
             self.button(w - 161, HEAD + 6, 78, 28, "Preview", "docpreview", f.document_preview);
