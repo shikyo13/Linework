@@ -22,7 +22,7 @@ pub struct Turns {
 #[derive(Default)]
 struct State {
     held: usize,
-    /// Buffers of large files that are done with. Together with those in use there are never more than `most`.
+    /// Buffers of large files that are done with. Together with those of the turns there are never more than `most`.
     spare: Vec<Vec<u8>>,
 }
 
@@ -56,7 +56,8 @@ impl Turn<'_> {
     /// Moves what `content` holds so far into the buffer of an earlier large file, when one is spare.
     pub(crate) fn lend(&mut self, content: &mut Vec<u8>) {
         let spare = self.turns.state().spare.pop();
-        if let Some(mut spare) = spare {
+        // A buffer that has grown large already takes the place of the spare one.
+        if let Some(mut spare) = spare.filter(|_| content.capacity() as u64 <= LARGE) {
             spare.clear();
             spare.extend_from_slice(content);
             self.own = mem::replace(content, spare);

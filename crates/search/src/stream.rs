@@ -103,7 +103,7 @@ pub fn stream(files: &dyn Files, options: Options, stop: &AtomicBool, progress: 
             let read = match &reached {
                 Ok(Reached::End { .. }) => Read::Bytes { bytes: &content, complete: true },
                 Ok(Reached::Head) => Read::Bytes { bytes: &content, complete: false },
-                Ok(Reached::Large) => Read::Large,
+                Ok(Reached::Large(_)) => Read::Large,
                 Ok(Reached::Stopped) => break,
                 Err(code) => {
                     totals.failed += 1;

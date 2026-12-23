@@ -46,6 +46,7 @@ pub struct Large {
     pub path: String,
     /// The same file, absolute and to be opened by, also when its name is not valid Unicode.
     pub place: PathBuf,
+    /// As the open file gave it: the folder lists an old size for one that a program is writing to.
     pub size: u64,
     /// Its modified, accessed and created times.
     pub times: (u64, u64, u64),
@@ -285,9 +286,9 @@ fn visit_one((gathered, wide): &mut Scratch, found: &Found, reader: &Reader, vis
     // A file that cannot be opened is passed over; one left out for want of memory must not go unseen.
     assert!(!matches!(reached, Err(ERROR_NOT_ENOUGH_MEMORY)), "not enough memory to read {}", found.path);
     let times = (found.modified, found.accessed, found.created);
-    if let Ok(Reached::Large) = reached {
+    if let Ok(Reached::Large(size)) = reached {
         let place = OsString::from_wide(found.wide).into();
-        gathered.large.push(Large { path: found.path.to_owned(), place, size: found.size, times, marked: has_mark(&content) });
+        gathered.large.push(Large { path: found.path.to_owned(), place, size, times, marked: has_mark(&content) });
     }
     if let Ok(Reached::End { .. } | Reached::Head) = reached {
         gathered.files += 1;

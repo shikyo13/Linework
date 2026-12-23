@@ -1,7 +1,7 @@
 use super::*;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn words(list: &[&str]) -> Vec<String> {
     list.iter().map(|w| (*w).to_owned()).collect()
@@ -358,6 +358,31 @@ fn a_full_list_ends_the_search_of_a_large_file() {
     let report = search(&q, &AtomicBool::new(false)).unwrap();
     assert!(report.truncated);
     assert_eq!((report.hits.len(), report.groups[0].matched_lines), (3, 4));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_cancelled_search_leaves_no_gap_in_a_large_file() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("large.txt"), ("a line of this text\n".repeat(11) + "and then a needle\n").repeat(80_000)).unwrap();
+    let mut q = SearchRequest::new(dir.path().into(), words(&["needle"]));
+    q.max_hits = usize::MAX;
+    let places = |report: SearchReport| report.hits.into_iter().map(|hit| hit.offset).collect::<Vec<_>>();
+    let began = std::time::Instant::now();
+    let all = places(search(&q, &AtomicBool::new(false)).unwrap());
+    let whole = began.elapsed();
+    assert_eq!(all.len(), 80_000);
+    for part in 1..=16 {
+        let cancel = AtomicBool::new(false);
+        let some = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(whole * part / 20);
+                cancel.store(true, Ordering::Relaxed);
+            });
+            places(search(&q, &cancel).unwrap())
+        });
+        assert!(some[..] == all[..some.len()], "{} matches", some.len());
+    }
 }
 
 #[cfg(windows)]

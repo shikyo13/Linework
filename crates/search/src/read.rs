@@ -47,8 +47,8 @@ pub(crate) enum Reached<'a> {
     End { turn: Option<Turn<'a>> },
     /// The head held a zero byte, so the rest was left.
     Head,
-    /// It is large, and the reader leaves large files to its caller.
-    Large,
+    /// It is large, of this size by now, and the reader leaves large files to its caller.
+    Large(u64),
     /// The search was stopped.
     Stopped,
 }
@@ -164,7 +164,7 @@ impl Reader<'_> {
                 }
                 if size > LARGE {
                     if size > self.leave_over && got == HEAD {
-                        return Ok(Reached::Large);
+                        return Ok(Reached::Large(open.size()?));
                     }
                     turn = Some(self.large_turn(into));
                 }
@@ -186,7 +186,7 @@ impl Reader<'_> {
                     return Ok(Reached::Head);
                 }
                 if !self.sizes_fresh && into.len() as u64 > self.leave_over {
-                    return Ok(Reached::Large);
+                    return Ok(Reached::Large(open.size()?));
                 }
                 turn = Some(self.large_turn(into));
             }
