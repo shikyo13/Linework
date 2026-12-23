@@ -373,7 +373,8 @@ fn file_wide_edits_and_active_writer(app: &mut App, dir: &Path, i: usize, source
     drop(writer);
 }
 fn scroll_bar_moves_the_text(app: &mut App, dir: &Path) {
-    let text: String = (0..900).map(|n| format!("line {n}\n")).collect();
+    // Long enough for one pixel of the bar to stand for several lines.
+    let text: String = (0..9000).map(|n| format!("line {n}\n")).collect();
     fixture(app, &dir.join("scrolled.txt"), &text);
     let (bar, editor) = (app.scroll[app.active], app.edit().hwnd());
     let ask = |m| msg(editor, m, 0, 0);
@@ -393,6 +394,13 @@ fn scroll_bar_moves_the_text(app: &mut App, dir: &Path) {
     mouse(WM_LBUTTONUP, client(bar).1 - 5);
     assert_eq!(ask(GETFIRSTVISIBLELINE), ask(LINESONSCREEN) - 1, "a page further");
     assert_eq!(msg(bar, windows_sys::Win32::UI::WindowsAndMessaging::SBM_GETPOS, 0, 0), ask(GETFIRSTVISIBLELINE));
+    // Other programs move the bar with the messages of a standard scroll bar, which count lines here.
+    let ask_for = |what: i32, at: usize| {
+        let owner = unsafe { GetParent(hwnd(bar)) } as H;
+        msg(owner, WM_VSCROLL, what as usize | at << 16, bar);
+        ask(GETFIRSTVISIBLELINE)
+    };
+    assert_eq!([ask_for(SB_THUMBPOSITION, 500), ask_for(SB_LINEDOWN, 0), ask_for(SB_TOP, 0)], [500, 501, 0]);
     // Taking the thumb without moving it leaves the text alone, whatever line its pixel stands for.
     for line in 100..110 {
         msg(editor, SETFIRSTVISIBLELINE, line, 0);
@@ -411,6 +419,14 @@ fn scroll_bar_moves_the_text(app: &mut App, dir: &Path) {
         mouse(WM_LBUTTONUP, y);
         assert_eq!(ask(GETFIRSTVISIBLELINE), line as isize, "pressed, not dragged");
     }
+    // Just below the start the thumb is already at the top. Pulling it up still leads to the first line.
+    msg(editor, SETFIRSTVISIBLELINE, 1, 0);
+    crate::scroll_bar::follow(editor);
+    mouse(WM_LBUTTONDOWN, 5);
+    assert_eq!(ask(GETFIRSTVISIBLELINE), 1, "on the thumb");
+    mouse(WM_MOUSEMOVE, -far);
+    mouse(WM_LBUTTONUP, -far);
+    assert_eq!(ask(GETFIRSTVISIBLELINE), 0, "pulled up to the start");
     // In the preview's divider the thumb scrolls, and all around it is the handle for the width.
     msg(editor, SETFIRSTVISIBLELINE, 0, 0);
     crate::scroll_bar::follow(editor);

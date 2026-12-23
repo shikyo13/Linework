@@ -172,9 +172,36 @@ fn scroll_to(h: H, s: &State, at: i32) {
         msg(neighbor(h, -FROM_EDITOR), SCI_SETFIRSTVISIBLELINE, at.max(0) as usize, 0);
     }
 }
+/// Another program moved the bar and tells its owner, as Windows' own bars do.
+/// False for a paged file, whose place Linework works out itself.
+pub(crate) fn asked(bar: H, what: i32, at: i32) -> bool {
+    let Some(s) = state(bar).filter(|s| !s.paged.get()) else { return false };
+    let r = s.range.get();
+    let to = match what {
+        SB_THUMBTRACK | SB_THUMBPOSITION => {
+            // The message has room for 16 bits. Programs put the whole number into the control first.
+            let whole = msg(bar, SBM_GETPOS, 0, 0) as i32;
+            if whole & 0xffff == at { whole } else { at }
+        }
+        SB_LINEUP => r.at - 1,
+        SB_LINEDOWN => r.at + 1,
+        SB_PAGEUP => page_from(r, -1),
+        SB_PAGEDOWN => page_from(r, 1),
+        SB_TOP => 0,
+        SB_BOTTOM => r.last,
+        _ => return true,
+    };
+    scroll_to(bar, s, to.clamp(0, r.last));
+    follow(neighbor(bar, -FROM_EDITOR));
+    true
+}
 fn tell(h: H, what: i32, at: i32) {
     let parent = unsafe { GetParent(hwnd(h)) } as H;
     msg(parent, WM_VSCROLL, what as usize | (at.clamp(0, 0xffff) as usize) << 16, h);
+}
+/// One page up (-1) or down (1).
+fn page_from(r: Range, way: i32) -> i32 {
+    r.at.saturating_add(way * (r.page - 1).max(1)).clamp(0, r.last)
 }
 /// Move by a page while the pointer is still beyond the thumb.
 fn page(h: H, s: &State) {
@@ -185,8 +212,7 @@ fn page(h: H, s: &State) {
     if s.paged.get() {
         tell(h, if way < 0 { SB_PAGEUP } else { SB_PAGEDOWN }, 0);
     } else {
-        let r = s.range.get();
-        scroll_to(h, s, r.at.saturating_add(way * (r.page - 1).max(1)).min(r.last));
+        scroll_to(h, s, page_from(s.range.get(), way));
         follow(neighbor(h, -FROM_EDITOR));
     }
 }
@@ -194,11 +220,12 @@ fn drag(h: H, s: &State, y: i32) {
     let (Some((taken, held)), Some((_, height))) = (s.held.get(), thumb(h, s)) else { return };
     let gap = size(h, GAP);
     let way = client(h).1 - 2 * gap - height;
-    let top = (y - taken - gap).clamp(0, way.max(0));
-    if top == held {
+    let wanted = y - taken - gap;
+    if wanted == held {
         // One pixel stands for many lines of a long text. Only a move may choose among them.
         return;
     }
+    let top = wanted.clamp(0, way.max(0));
     s.held.set(Some((taken, top)));
     let last = s.range.get().last as i64;
     scroll_to(h, s, ((top as i64 * last + way as i64 / 2) / way.max(1) as i64) as i32);

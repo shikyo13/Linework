@@ -351,11 +351,11 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
                 0
             }
             WM_VSCROLL if l != 0 => {
-                push(Event::Scroll(
-                    (GetDlgCtrlID(hwnd(l)) - 710).max(0) as usize,
-                    (w & 65535) as u32,
-                    (w >> 16) as i32,
-                ));
+                let (what, at) = (w & 65535, (w >> 16 & 65535) as i32);
+                if !crate::scroll_bar::asked(l, what as i32, at) {
+                    let pane = (GetDlgCtrlID(hwnd(l)) - 710).max(0) as usize;
+                    push(Event::Scroll(pane, what as u32, at));
+                }
                 0
             }
             WM_CONTEXTMENU => {
