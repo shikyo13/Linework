@@ -234,7 +234,8 @@ pub(crate) fn release() {
 }
 pub(super) fn paint_pending() {
     // Let editor painting follow Windows' normal queue. A slow editor paint
-    // must not hold the next divider input behind a synchronous tree redraw.
+    // must not hold the next input of a sidebar drag, whose picture stands
+    // above the text. The preview's divider has none: see `divider::paint_step`.
     let children =
         BUTTONS.with_borrow(|buttons| buttons.iter().map(|b| b.hwnd).collect::<Vec<_>>());
     for h in children {

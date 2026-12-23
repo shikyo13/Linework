@@ -3,9 +3,9 @@
 //! GPU resize until the editor is about to paint its new viewport.
 use crate::{events, win::*};
 use linework_editor::sci::{SCI_STYLEGETBACK, STYLE_DEFAULT};
-use std::cell::Cell;
+use std::{cell::Cell, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, RECT},
     Graphics::Gdi::*,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
@@ -14,6 +14,8 @@ pub(crate) const FLUSH: u32 = WM_APP + 167;
 #[derive(Default)]
 struct State {
     size: Cell<Option<(usize, isize)>>,
+    /// Where the text was last painted.
+    painted: Cell<Option<RECT>>,
 }
 thread_local! { static APPLYING: Cell<H> = const { Cell::new(0) }; }
 pub(crate) fn install(h: H) {
@@ -24,19 +26,30 @@ pub(crate) fn install(h: H) {
         }
     }
 }
-/// What a wider editor uncovers still shows what stood there before, such as the
-/// divider. Give it the page's color at once, as the text itself takes a moment.
-fn clear_uncovered(h: H) {
+/// Where the editor stands in its parent.
+fn place(h: H) -> RECT {
     unsafe {
-        let part = CreateRectRgn(0, 0, 0, 0);
-        if GetUpdateRgn(hwnd(h), part, 0) > NULLREGION {
-            let dc = GetDC(hwnd(h));
-            SelectClipRgn(dc, part);
-            let (width, height) = client(h);
-            fill(dc, rect(0, 0, width, height), msg(h, SCI_STYLEGETBACK, STYLE_DEFAULT as usize, 0) as u32);
-            ReleaseDC(hwnd(h), dc);
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd(h), &mut r);
+        MapWindowPoints(null_mut(), GetParent(hwnd(h)), (&mut r as *mut RECT).cast(), 2);
+        r
+    }
+}
+/// What an editor has grown over still shows what stood there, such as the
+/// divider. Give it the page's color at once, as the text takes a moment to
+/// paint. The part that already shows text keeps it until then.
+fn clear_uncovered(h: H, painted: RECT) {
+    let now = place(h);
+    let (width, height) = (now.right - now.left, now.bottom - now.top);
+    let ground = msg(h, SCI_STYLEGETBACK, STYLE_DEFAULT as usize, 0) as u32;
+    unsafe {
+        let dc = GetDC(hwnd(h));
+        for (from, to) in [(0, painted.left - now.left), (painted.right - now.left, width)] {
+            if from < to {
+                fill(dc, rect(from, 0, to - from, height), ground);
+            }
         }
-        DeleteObject(part);
+        ReleaseDC(hwnd(h), dc);
     }
 }
 unsafe extern "system" fn proc(
@@ -52,7 +65,9 @@ unsafe extern "system" fn proc(
         match m {
             WM_SIZE if events::divider_dragging() && APPLYING.get() != h as H => {
                 s.size.set(Some((w, l)));
-                clear_uncovered(h as H);
+                if let Some(painted) = s.painted.get() {
+                    clear_uncovered(h as H, painted);
+                }
                 invalidate(h as H);
                 return 0;
             }
@@ -76,6 +91,7 @@ unsafe extern "system" fn proc(
         }
         let result = DefSubclassProc(h, m, w, l);
         if m == WM_PAINT {
+            s.painted.set(Some(place(h as H)));
             crate::sidebar_grip::editor_painted(h as H);
             crate::scroll_bar::follow(h as H);
         }

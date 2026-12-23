@@ -1353,8 +1353,10 @@
     covered = pixels;
     document.body.style.marginLeft = covered / devicePixelRatio + "px";
   }
-  // Zooming changes how many of the screen's pixels one of the page's stands for.
-  window.addEventListener("resize", () => cover(covered));
+  // Zoom or another screen changes how many of the screen's pixels one of the page's stands for.
+  (function watch() {
+    matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener("change", () => { cover(covered); watch(); }, {once: true});
+  })();
 
   window.__lw = {render, cover, options, effects, show, rest, reveal, where, track, peeked};
 })();

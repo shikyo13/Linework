@@ -601,7 +601,7 @@ impl App {
             }
             let text_end = if ground == Ground::Handle { right } else { bar_x };
             let header = if self.split { scale(29) } else { 0 };
-            layout.set(self.pane_headers[p], self.split.then(|| rect(x, top, dw, header)));
+            layout.set_anew(self.pane_headers[p], self.split.then(|| rect(x, top, dw, header)));
             let top = top + header;
             layout.set(self.editors[p].hwnd(), Some(rect(x, top, text_end - x, edge - top)));
             layout.set(self.scroll[p], Some(rect(bar_x, top, bar_w, edge - top)));
