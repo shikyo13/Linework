@@ -6,12 +6,13 @@
 //! crates here; the walk and the ignore rules are this crate's own.
 use crate::account::{self, Step};
 use crate::crew;
+use crate::read::{self, Reached, Reader, Turns};
 use crate::walk::{self, Found};
-use std::path::Path;
-use windows_sys::Win32::{
-    Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE},
-    Storage::FileSystem::{CreateFileW, ReadFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
+use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY;
 
 pub use crate::matcher::Query;
 
@@ -30,93 +31,6 @@ pub struct Gathered {
     /// For each part: the file's modified, accessed and created times, for --sort.
     pub times: Vec<(u64, u64, u64)>,
     content: Vec<u8>,
-}
-
-/// What is read of a large file before deciding whether it is text.
-const HEAD: usize = 64 * 1024;
-
-/// Whether bytes start with a UTF-16 byte-order mark (and not a UTF-32 one).
-fn utf16_mark(bytes: &[u8]) -> bool {
-    matches!(bytes, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]) && !bytes.starts_with(&[0xFF, 0xFE, 0, 0])
-}
-
-/// A file that starts with a UTF-16 byte-order mark, as UTF-8 text without
-/// the mark; None for any other file. Unpaired halves become U+FFFD.
-fn utf16(bytes: &[u8]) -> Option<String> {
-    if !utf16_mark(bytes) {
-        return None;
-    }
-    let little = bytes[0] == 0xFF;
-    let units = bytes[2..].chunks_exact(2).map(|pair| if little { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) });
-    Some(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
-}
-
-/// Reads a whole file by the name the walk gives, or without `whole` only its
-/// head when that already holds a zero byte. False when it cannot be read.
-fn read_file(found: &Found, wide: &mut Vec<u16>, into: &mut Vec<u8>, whole: bool) -> bool {
-    wide.clear();
-    wide.extend_from_slice(found.wide);
-    wide.push(0);
-    let opening = account::begin();
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, 0,
-            std::ptr::null_mut(),
-        )
-    };
-    account::end(Step::FileOpen, opening);
-    if handle == INVALID_HANDLE_VALUE {
-        return false;
-    }
-    into.clear();
-    // The listing gave the size; one read usually takes the whole file, and a
-    // second, empty one confirms the end only if the file has grown since.
-    // Ask for exactly what the listing says is there, never for the whole
-    // spare capacity: Windows checks every page of the buffer it is offered,
-    // so offering megabytes for a small file costs time for nothing.
-    // A large file is read in two steps, its head and then exactly the rest,
-    // so a binary one (a zero byte in its head) is left after the head; the
-    // caller skips any file with a zero byte, and the rest cannot change that.
-    let size = found.size as usize;
-    let mut head = size > HEAD;
-    let mut want = if head { HEAD } else { size.max(1) };
-    let mut ok = true;
-    loop {
-        into.reserve(want);
-        let ask = want.min(u32::MAX as usize) as u32;
-        let mut got = 0u32;
-        let reading = account::begin();
-        let read = unsafe { ReadFile(handle, into.spare_capacity_mut().as_mut_ptr().cast(), ask, &mut got, std::ptr::null_mut()) };
-        account::end(Step::FileRead, reading);
-        if read == 0 {
-            ok = false;
-            break;
-        }
-        unsafe { into.set_len(into.len() + got as usize) };
-        if head {
-            head = false;
-            // UTF-16 text has zero bytes too; a file with its mark is read on and decoded.
-            if !whole && memchr::memchr(0, into).is_some() && !utf16_mark(into) {
-                break;
-            }
-            if got as usize == HEAD {
-                want = size - HEAD;
-                continue;
-            }
-        }
-        // A full first read of the listed size is the whole file. Anything
-        // else (a short read, or a file that grew) is followed to its end.
-        if got == 0 || (got == ask && into.len() as u64 == found.size) {
-            break;
-        }
-        want = 64 * 1024;
-    }
-    // Closing here measured faster than handing handles to a closing thread,
-    // which became the bottleneck (twice as slow over 29,498 files).
-    let closing = account::begin();
-    unsafe { CloseHandle(handle) };
-    account::end(Step::FileClose, closing);
-    ok
 }
 
 /// One matching line of a file's bytes.
@@ -226,19 +140,15 @@ pub type Format<'a> = dyn Fn(&str, &[u8], &[LineHit], &mut Vec<u8>) -> u64 + Syn
 pub fn tree_with(root: &Path, options: walk::Options, query: &Query, format: &Format<'_>) -> std::io::Result<Vec<Gathered>> {
     files(root, options, false, &|read: &FileRead, out: &mut Vec<u8>| {
         let checking = account::begin();
-        let decoded = utf16(read.bytes);
-        let content: &[u8] = decoded.as_ref().map_or(read.bytes, |text| text.as_bytes());
-        let text = read.complete && memchr::memchr(0, content).is_none();
+        let text = read::text(read.bytes, read.complete);
         account::end(Step::Binary, checking);
-        if !text {
-            return Outcome::default();
-        }
+        let Some(content) = text else { return Outcome::default() };
         let mut hits = Vec::new();
-        matching_lines(query, content, true, |hit| hits.push(hit));
+        matching_lines(query, &content, true, |hit| hits.push(hit));
         if hits.is_empty() {
             return Outcome::default();
         }
-        Outcome { lines: format(read.found.path, content, &hits, out), matches: 0 }
+        Outcome { lines: format(read.found.path, &content, &hits, out), matches: 0 }
     })
 }
 
@@ -267,16 +177,16 @@ pub type Visit<'a> = dyn Fn(&FileRead, &mut Vec<u8>) -> Outcome + Sync + 'a;
 /// on the reading thread. With `whole`, a file whose head holds a zero byte
 /// is read to its end too (binary files are then searched, not passed over).
 pub fn files(root: &Path, options: walk::Options, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
-    walk::walk(root, options.reading(), Scratch::default, |scratch, found| visit_one(scratch, found, whole, visit))
+    let reader = reader(whole);
+    walk::walk(root, options.reading(), Scratch::default, |scratch, found| visit_one(scratch, found, &reader, visit))
         .map(|states| states.into_iter().map(|(gathered, ..)| gathered).collect())
 }
 
 /// `files` for a given list of files under `root` (paths relative to it, with their sizes); 0 threads for as many as suit it.
 pub fn files_listed(root: &Path, list: &[(String, u64)], threads: usize, whole: bool, visit: &Visit<'_>) -> std::io::Result<Vec<Gathered>> {
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let base: Vec<u16> = std::path::absolute(root)?.as_os_str().encode_wide().collect();
-    let next = AtomicUsize::new(0);
+    let (next, reader) = (AtomicUsize::new(0), reader(whole));
     let threads = if threads == 0 { crew::reading_threads() } else { threads };
     Ok(crew::run(threads.min(list.len()), |member| {
         let mut scratch = Scratch::default();
@@ -289,16 +199,29 @@ pub fn files_listed(root: &Path, list: &[(String, u64)], threads: usize, whole: 
             wide.push(u16::from(b'\\'));
             wide.extend(path.encode_utf16().map(|unit| if unit == u16::from(b'/') { u16::from(b'\\') } else { unit }));
             let found = Found { path, wide: &wide, size: *size, modified: 0, accessed: 0, created: 0 };
-            visit_one(&mut scratch, &found, whole, visit);
+            visit_one(&mut scratch, &found, &reader, visit);
         }
     }))
 }
 
-fn visit_one((gathered, wide): &mut Scratch, found: &Found, whole: bool, visit: &Visit<'_>) {
+/// Reads for a search of a folder, which runs to its end: nothing stops it, and nobody watches how far it is.
+fn reader(whole: bool) -> Reader<'static> {
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    static UNWATCHED: AtomicU64 = AtomicU64::new(0);
+    Reader { whole, sizes_fresh: true, leave_large: false, stop: &NEVER, bytes: &UNWATCHED, turns: Turns::default() }
+}
+
+fn visit_one((gathered, wide): &mut Scratch, found: &Found, reader: &Reader, visit: &Visit<'_>) {
     let mut content = std::mem::take(&mut gathered.content);
-    if read_file(found, wide, &mut content, whole) {
+    wide.clear();
+    wide.extend_from_slice(found.wide);
+    wide.push(0);
+    let reached = reader.file(wide, found.size, &mut content);
+    // A file that cannot be opened is passed over; one left out for want of memory must not go unseen.
+    assert!(!matches!(reached, Err(ERROR_NOT_ENOUGH_MEMORY)), "not enough memory to read {}", found.path);
+    if let Ok(Reached::End { .. } | Reached::Head) = reached {
         gathered.files += 1;
-        let complete = whole || content.len() as u64 >= found.size;
+        let complete = reader.whole || content.len() as u64 >= found.size;
         gathered.bytes += content.len() as u64;
         let from = gathered.out.len();
         let matching = account::begin();
@@ -312,9 +235,9 @@ fn visit_one((gathered, wide): &mut Scratch, found: &Found, whole: bool, visit: 
             gathered.times.push((found.modified, found.accessed, found.created));
         }
     }
+    read::release(&mut content);
     gathered.content = content;
 }
-
 /// How the files of a folder search are put in order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Order {

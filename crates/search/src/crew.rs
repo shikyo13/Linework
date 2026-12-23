@@ -9,7 +9,7 @@ use std::{
     any::Any,
     panic::AssertUnwindSafe,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex, PoisonError,
     },
     thread::{Builder, Scope},
@@ -35,6 +35,8 @@ pub fn reading_threads() -> usize {
 pub struct Member<'a> {
     /// Starts the next thread; only the newest one has it, until it finds work.
     follow: Option<&'a dyn Fn()>,
+    /// Set when a thread of the crew has panicked.
+    broken: &'a AtomicBool,
 }
 
 impl Member<'_> {
@@ -44,6 +46,11 @@ impl Member<'_> {
             follow();
         }
     }
+
+    /// Whether another thread has panicked, so that the work is lost anyway.
+    pub fn abandoned(&self) -> bool {
+        self.broken.load(Ordering::Relaxed)
+    }
 }
 
 /// The threads at work, and what they leave behind.
@@ -52,6 +59,7 @@ struct Crew<W, S> {
     work: W,
     /// Threads started so far, or refused because there were enough.
     started: AtomicUsize,
+    broken: AtomicBool,
     given: Mutex<Vec<S>>,
     panicked: Mutex<Option<Box<dyn Any + Send>>>,
 }
@@ -60,11 +68,14 @@ impl<W: Fn(&mut Member) -> S + Sync, S: Send> Crew<W, S> {
     /// One thread's whole life. One with a `follower` starts the next when it finds work.
     fn serve<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, follower: bool) {
         let follow = || self.add(scope);
-        let mut member = Member { follow: if follower { Some(&follow) } else { None } };
+        let mut member = Member { follow: if follower { Some(&follow) } else { None }, broken: &self.broken };
         // Nothing of an ended thread is used after a panic, which goes on to the caller.
         match std::panic::catch_unwind(AssertUnwindSafe(|| (self.work)(&mut member))) {
             Ok(state) => self.given.lock().unwrap_or_else(PoisonError::into_inner).push(state),
-            Err(panic) => *self.panicked.lock().unwrap_or_else(PoisonError::into_inner) = Some(panic),
+            Err(panic) => {
+                self.broken.store(true, Ordering::Relaxed);
+                *self.panicked.lock().unwrap_or_else(PoisonError::into_inner) = Some(panic);
+            }
         }
     }
 
@@ -82,7 +93,7 @@ impl<W: Fn(&mut Member) -> S + Sync, S: Send> Crew<W, S> {
 pub fn run<S: Send>(threads: usize, work: impl Fn(&mut Member) -> S + Sync) -> Vec<S> {
     let threads = threads.max(1);
     let at_once = threads.min(working_threads());
-    let crew = Crew { threads, work, started: AtomicUsize::new(at_once), given: Mutex::default(), panicked: Mutex::default() };
+    let crew = Crew { threads, work, started: AtomicUsize::new(at_once), broken: AtomicBool::new(false), given: Mutex::default(), panicked: Mutex::default() };
     let shared = &crew;
     std::thread::scope(|scope| {
         for _ in 0..at_once {
