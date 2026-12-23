@@ -13,7 +13,7 @@
   const ATTRS = new Set("alt class colspan dir height id lang open reversed rowspan scope start style title width".split(" "));
   // What an HTML page may show besides. Without scripts and forms its controls lead nowhere.
   const PAGE_TAGS = new Set("address big button center dialog fieldset font form hgroup legend menu meter nobr optgroup option output progress search select strike textarea tt".split(" "));
-  const PAGE_ATTRS = new Set("align bgcolor border cellpadding cellspacing checked color cols disabled face for hidden high label low max min multiple name nowrap optimum placeholder readonly role rows selected size step tabindex type valign value".split(" "));
+  const PAGE_ATTRS = new Set("align alink bgcolor border cellpadding cellspacing checked color cols disabled face for hidden high label link low max media min multiple name nowrap optimum placeholder readonly role rows selected size step tabindex text type valign value vlink".split(" "));
   const PAGE_INPUTS = new Set("button checkbox color date datetime-local email month number password radio range reset search submit tel text time url week".split(" "));
   const DROP = new Set("script noscript iframe frame frameset object embed base meta link title audio video canvas template math".split(" "));
   const BLOCKS = "p,li,td,th,h1,h2,h3,h4,h5,h6,pre,blockquote,dd,dt,div,figcaption,summary,caption,section,details,figure,tr";
@@ -31,7 +31,7 @@
   const DENSE = /[฀-໿က-႟ក-៿぀-ヿ㐀-䶿一-鿿豈-﫿ｦ-ﾟ]/;
   const calmSystem = matchMedia("(prefers-reduced-motion: reduce)");
   const S = {
-    doc: null, ui: null, root: null, own: false, view: "", rev: -1, mapped: false, live: false,
+    doc: null, ui: null, root: null, own: false, styles: [], view: "", rev: -1, mapped: false, live: false,
     edit: null, played: 0, span: null,
     opts: {
       style: "pill", letters: false, margin: false, dim: 23, calm: false, click: true,
@@ -41,7 +41,7 @@
     // Traces being painted, the selection and caret the host last reported,
     // and the caret position the page last scrolled to.
     slots: [], want: null, followed: -1, peeks: 0,
-    // The line at the top of the view while the width changes.
+    // The lines at the top of the view while the width changes.
     held: null,
   };
   const post = message => {
@@ -49,6 +49,20 @@
     if (S.live && host) host.postMessage(message);
   };
   const article = () => S.root;
+
+  // In a form, a control hides the property of the form that has the control's
+  // name or id. A picture's name does the same to its document. Nodes that may
+  // hold a page's own names are therefore read with the browser's functions,
+  // and never through the node itself.
+  const reader = (type, names) => names.split(" ").map(name => {
+    const own = Object.getOwnPropertyDescriptor(type.prototype, name);
+    return [name, Function.prototype.call.bind(own.get || own.value)];
+  });
+  const dom = Object.fromEntries([
+    ...reader(Node, "nodeType childNodes lastChild nextSibling previousSibling parentElement appendChild isEqualNode isConnected"),
+    ...reader(Element, "localName attributes getAttribute hasAttribute getBoundingClientRect getClientRects closest"),
+    ...reader(Document, "documentElement head body"),
+  ]);
 
   /** The node at a point of the frame's view, and the place in it. */
   function caretAt(d, x, y) {
@@ -96,6 +110,7 @@
   function build(d, p) {
     const out = d.createDocumentFragment();
     out.limited = false;
+    out.styles = d.createDocumentFragment();
     if (p.kind === "SVG") {
       if (p.content) {
         const img = d.createElement("img");
@@ -108,14 +123,19 @@
     // Parsed text is inert. Only explicit reading elements and attributes
     // are recreated in the sandbox. Source code never runs.
     const own = p.kind === "HTML";
-    let nodes;
+    const todo = [];
+    const read = (from, target) => {
+      const nodes = dom.childNodes(from);
+      for (let i = nodes.length - 1; i >= 0; i--) todo.push([nodes[i], target]);
+    };
     if (own) {
       out.page = new DOMParser().parseFromString(p.content, "text/html");
-      nodes = [...out.page.head.childNodes, ...out.page.body.childNodes];
+      read(dom.body(out.page), out);
+      read(dom.head(out.page), out.styles);
     } else {
       const template = d.createElement("template");
       template.innerHTML = p.content;
-      nodes = [...template.content.childNodes];
+      read(template.content, out);
     }
     // Source positions are accepted only with this render's own nonce, so
     // markup written in the document cannot claim a position.
@@ -124,19 +144,19 @@
     // recorded on the top-level node that holds it.
     let base = 0, top = 0, remaining = 20000;
     const put = (parent, node) => {
-      parent.append(node);
+      dom.appendChild(parent, node);
       if (parent === out) { node.__b = base; top = base; }
     };
-    const todo = nodes.reverse().map(n => [n, out]);
     while (todo.length && remaining-- > 0) {
       const [n, parent] = todo.pop();
-      if (n.nodeType === Node.TEXT_NODE) {
-        const last = parent.lastChild;
-        if (last && last.nodeType === Node.TEXT_NODE) last.appendData(n.data);
+      const type = dom.nodeType(n);
+      if (type === Node.TEXT_NODE) {
+        const last = dom.lastChild(parent);
+        if (last && dom.nodeType(last) === Node.TEXT_NODE) last.appendData(n.data);
         else put(parent, d.createTextNode(n.data));
         continue;
       }
-      if (n.nodeType === Node.COMMENT_NODE) {
+      if (type === Node.COMMENT_NODE) {
         if (marker && n.data.startsWith(marker)) {
           const value = Number(n.data.slice(marker.length));
           if (Number.isSafeInteger(value) && value >= 0) base = value;
@@ -144,8 +164,8 @@
         }
         continue;
       }
-      if (n.nodeType !== Node.ELEMENT_NODE) continue;
-      const tag = n.localName.toLowerCase();
+      if (type !== Node.ELEMENT_NODE) continue;
+      const tag = dom.localName(n).toLowerCase();
       if (DROP.has(tag)) continue;
       let target = parent;
       if (tag === "svg") {
@@ -153,7 +173,7 @@
         img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(n));
         put(parent, img); continue;
       }
-      const o = Number(n.getAttribute("data-o")), l = Number(n.getAttribute("data-l"));
+      const o = Number(dom.getAttribute(n, "data-o")), l = Number(dom.getAttribute(n, "data-l"));
       if (marker && tag === "span" && n.getAttribute("data-lw") === p.nonce
           && Number.isSafeInteger(o) && Number.isSafeInteger(l) && o >= 0 && l >= 0) {
         // A text run with its place in the source, kept relative to its
@@ -165,10 +185,14 @@
         if (n.hasAttribute("data-x")) target.setAttribute("data-x", "");
         remaining++;
       } else if (TAGS.has(tag) || own && PAGE_TAGS.has(tag)) {
-        const type = tag === "input" ? (n.getAttribute("type") || "text").toLowerCase() : "";
-        if (type && type !== "checkbox" && !(own && PAGE_INPUTS.has(type))) continue;
+        const control = tag === "input" ? (n.getAttribute("type") || "text").toLowerCase() : "";
+        if (control && control !== "checkbox" && !(own && PAGE_INPUTS.has(control))) continue;
         target = d.createElement(tag);
-        for (const a of n.attributes) if (shown(a.name, own)) target.setAttribute(a.name, a.value);
+        for (const a of dom.attributes(n)) {
+          // These two would give the frame's document a property of that name.
+          if (a.name === "name" && (tag === "img" || tag === "form")) continue;
+          if (shown(a.name, own)) target.setAttribute(a.name, a.value);
+        }
         // A link inside the page. The frame's own address makes it a jump
         // within this document instead of a navigation to the shell.
         const href = tag === "a" ? n.getAttribute("href") || "" : "";
@@ -200,7 +224,7 @@
         }
         put(parent, target);
       }
-      for (let i = n.childNodes.length - 1; i >= 0; i--) todo.push([n.childNodes[i], target]);
+      read(n, target);
     }
     out.limited = todo.length > 0;
     return out;
@@ -233,14 +257,23 @@
     return S.root;
   }
 
+  /** Put the styles of the page's head into the frame's, after Linework's, unless they are there. */
+  function styleSheet(d, styles) {
+    const next = [...styles.childNodes];
+    if (next.length === S.styles.length && next.every((n, i) => n.isEqualNode(S.styles[i]))) return;
+    for (const n of S.styles) n.remove();
+    d.head.append(styles);
+    S.styles = next;
+  }
+
   /** Where the first block from `el` on that comes again in `out`, just once, is on the page now. */
   function comesAgain(el, stop, out) {
     let tries = 40;
-    for (let n = el; n && n !== stop && tries; n = n.nextSibling) {
-      if (n.nodeType !== Node.ELEMENT_NODE) continue;
+    for (let n = el; n && n !== stop && tries; n = dom.nextSibling(n)) {
+      if (dom.nodeType(n) !== Node.ELEMENT_NODE) continue;
       tries--;
-      const equal = [...out.children].filter((c) => c.isEqualNode(n));
-      if (equal.length === 1) return {el: equal[0], edge: "top", at: n.getBoundingClientRect().top};
+      const equal = [...out.children].filter((c) => dom.isEqualNode(c, n));
+      if (equal.length === 1) return {el: equal[0], edge: "top", at: dom.getBoundingClientRect(n).top};
     }
     return null;
   }
@@ -248,6 +281,7 @@
   /** Replace only what changed and keep the reader's place on the page. */
   function patch(root, out, same, win) {
     if (!same) {
+      styleSheet(root.ownerDocument, out.styles);
       root.replaceChildren(out);
       if (win.scrollX || win.scrollY) win.scrollTo({left: 0, top: 0, behavior: "instant"});
       return;
@@ -255,19 +289,22 @@
     const x = win.scrollX, y = win.scrollY;
     // Keep unchanged paragraphs, selected text and decoded images attached.
     // Compare only sanitized nodes, including attributes such as checkbox state.
+    // Only a page with source positions needs its blocks' offsets.
+    const keep = (block, next) => {
+      if (!S.own) block.__b = next.__b;
+      out.removeChild(next);
+    };
     let first = root.firstChild;
-    while (first && out.firstChild && first.isEqualNode(out.firstChild)) {
-      first.__b = out.firstChild.__b;
-      first = first.nextSibling;
-      out.firstChild.remove();
+    while (first && out.firstChild && dom.isEqualNode(first, out.firstChild)) {
+      keep(first, out.firstChild);
+      first = dom.nextSibling(first);
     }
     let after = null;
     let last = root.lastChild;
-    while (first && first !== after && last && out.lastChild && last.isEqualNode(out.lastChild)) {
-      last.__b = out.lastChild.__b;
+    while (first && first !== after && last && out.lastChild && dom.isEqualNode(last, out.lastChild)) {
+      keep(last, out.lastChild);
       after = last;
-      last = last.previousSibling;
-      out.lastChild.remove();
+      last = dom.previousSibling(last);
     }
     // The reader's place is the first block still on screen. If that block is
     // the one being replaced, hold the bottom edge of the block before it. With
@@ -278,27 +315,28 @@
       let lo = 0, hi = kids.length;
       while (lo < hi) {
         const mid = (lo + hi) >>> 1;
-        if (kids[mid].getBoundingClientRect().bottom <= 0) lo = mid + 1; else hi = mid;
+        if (dom.getBoundingClientRect(kids[mid]).bottom <= 0) lo = mid + 1; else hi = mid;
       }
       let el = kids[lo] || null, edge = "top";
-      for (let n = first; el && n && n !== after; n = n.nextSibling) {
+      for (let n = first; el && n && n !== after; n = dom.nextSibling(n)) {
         if (n !== el) continue;
         if (el !== first) hold = comesAgain(el, after, out);
-        el = first.previousSibling;
-        while (el && el.nodeType !== Node.ELEMENT_NODE) el = el.previousSibling;
+        el = dom.previousSibling(first);
+        while (el && dom.nodeType(el) !== Node.ELEMENT_NODE) el = dom.previousSibling(el);
         edge = "bottom";
         break;
       }
-      if (el && !hold) hold = {el, edge, at: el.getBoundingClientRect()[edge]};
+      if (el && !hold) hold = {el, edge, at: dom.getBoundingClientRect(el)[edge]};
     }
+    styleSheet(root.ownerDocument, out.styles);
     while (first && first !== after) {
-      const next = first.nextSibling;
-      first.remove();
+      const next = dom.nextSibling(first);
+      root.removeChild(first);
       first = next;
     }
     if (out.firstChild) root.insertBefore(out, after);
     let top = y;
-    if (hold && hold.el.isConnected) top = win.scrollY + hold.el.getBoundingClientRect()[hold.edge] - hold.at;
+    if (hold && dom.isConnected(hold.el)) top = win.scrollY + dom.getBoundingClientRect(hold.el)[hold.edge] - hold.at;
     if (win.scrollX !== x || Math.abs(win.scrollY - top) > 0.5) win.scrollTo({left: x, top, behavior: "instant"});
   }
 
@@ -993,7 +1031,7 @@
         return;
       }
     }
-    const a = el.closest("a[href],a[data-href]");
+    const a = dom.closest(el, "a[href],a[data-href]");
     if (a) {
       if (P.el !== a) { hidePeek(); P.el = a; P.kind = "dwell"; P.timer = setTimeout(linkPeek, DWELL, a); }
       return;
@@ -1126,7 +1164,8 @@
   function onClick(ev) {
     const d = S.doc;
     if (!d || ev.button !== 0) return;
-    const box = ev.target && ev.target.closest ? ev.target.closest("input[type=checkbox][data-o]") : null;
+    const over = ev.target && dom.nodeType(ev.target) === Node.ELEMENT_NODE ? ev.target : null;
+    const box = over && dom.closest(over, "input[type=checkbox][data-o]");
     if (box) {
       // The source is what changes. The box turns when the page is redrawn
       // from it, so the two can never disagree.
@@ -1137,7 +1176,7 @@
       if (block && !box.disabled) post({t: "task", view: S.view, rev: S.rev, at: (block.__b || 0) + Number(box.getAttribute("data-o"))});
       return;
     }
-    const link = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+    const link = over && dom.closest(over, "a[href]");
     if (link) {
       // Nothing in this pane navigates. A link to a place on the page
       // scrolls there; with Alt it leads to its own source instead.
@@ -1203,7 +1242,7 @@
   function wire(d) {
     stop();
     S.doc = d;
-    S.root = d.querySelector("article"); S.own = false;
+    S.root = d.querySelector("article"); S.own = false; S.styles = [];
     const win = frame.contentWindow;
     const make = name => {
       const el = d.createElement("div");
@@ -1360,8 +1399,8 @@
     const out = build(d, p);
     const root = sheetFor(d, !!out.page);
     if (out.page) {
-      dress(d.documentElement, out.page.documentElement);
-      dress(d.body, out.page.body);
+      dress(d.documentElement, dom.documentElement(out.page));
+      dress(d.body, dom.body(out.page));
     } else d.documentElement.classList.toggle("light", light);
     const notice = $("notice");
     const text = ((p.notice || "") + (out.limited ? " Preview limited to the first 20,000 nodes." : "")).trim();
@@ -1406,42 +1445,69 @@
   }
 
   // ---- the reader's line: it stays where it is while the page changes its width ----
-  /** Where the held text or picture is now. */
-  function heldTop(line) {
-    if (line.range) {
-      const r = line.range.getClientRects()[0];
-      if (r) return r.top;
+  /** The element around `el` that stays in view by itself while the page scrolls. */
+  function pinned(el, win) {
+    for (let n = el; n; n = dom.parentElement(n)) {
+      if (["fixed", "sticky"].includes(win.getComputedStyle(n).position)) return n;
     }
-    const r = line.el.getBoundingClientRect();
-    return r.top + r.height * line.part;
+    return null;
+  }
+  const boxOf = line => (line.range ? line.range.getClientRects() : dom.getClientRects(line.el))[0];
+  /** Where a held text or picture is now, or null while the page hides or pins it. */
+  function heldTop(line, win) {
+    const box = boxOf(line);
+    return box && !pinned(line.el, win) ? box.top + box.height * line.part : null;
+  }
+  /** The text at this height of the view, or the picture or other element there. */
+  function lineAt(d, win, y) {
+    const x = win.innerWidth / 2, [node, offset] = caretAt(d, x, y);
+    if (node && node.nodeType === Node.TEXT_NODE) {
+      // A space can vanish where a line ends. A letter always has its place.
+      let at = offset;
+      while (at < node.length && SPACE.test(node.data[at])) at++;
+      if (at < node.length) {
+        const range = d.createRange();
+        range.setStart(node, at);
+        range.setEnd(node, at + 1);
+        const line = {el: node.parentElement, range, part: 0, at: 0}, box = boxOf(line);
+        if (box && box.bottom > 0 && box.top < win.innerHeight) return line;
+      }
+    }
+    const el = d.elementFromPoint(x, y), line = {el, range: null, part: 0, at: 0}, box = el && boxOf(line);
+    // What surrounds the whole view says nothing about a place in it.
+    if (!box || !box.height || box.height > win.innerHeight && dom.childNodes(el).length) return null;
+    line.part = Math.min(1, Math.max(0, (y - box.top) / box.height));
+    return line;
   }
   /**
-   * What stands at the top of the view. It is chosen once and kept until the
-   * reader scrolls, so a drag back and forth ends where it began.
+   * Whether the page has a line to hold. The first one at the top of the view
+   * counts, and the next ones stand in while the page hides or pins it at some
+   * width. They are chosen once and kept until the reader scrolls, so a drag
+   * back and forth ends where it began.
    */
-  function held() {
-    const d = S.doc, win = frame.contentWindow;
-    if (!d || !win || win.scrollY <= 0) return null;
-    if (S.held && S.held.el.isConnected) return S.held;
-    const [node, offset] = caretAt(d, win.innerWidth / 2, 2);
-    if (!node) return null;
-    const text = node.nodeType === Node.TEXT_NODE, child = node.childNodes[offset];
-    const el = text ? node.parentElement : child && child.nodeType === Node.ELEMENT_NODE ? child : node;
-    if (!el || el.nodeType !== Node.ELEMENT_NODE) return null;
-    const box = el.getBoundingClientRect();
-    const line = {el, range: null, part: box.top < 0 && box.height ? Math.min(1, -box.top / box.height) : 0, at: 0, y: 0};
-    if (text && node.length) {
-      line.range = d.createRange();
-      line.range.setStart(node, Math.min(offset, node.length - 1));
-      line.range.setEnd(node, line.range.startOffset + 1);
+  function held(win) {
+    if (S.held) return true;
+    if (!S.doc || !win || win.scrollY <= 0) return false;
+    const lines = [], step = win.innerHeight / 8;
+    for (let y = 2, tries = 12; y < win.innerHeight && tries && lines.length < 3; tries--) {
+      const line = lineAt(S.doc, win, y), pin = line && pinned(line.el, win);
+      if (line && !pin) {
+        line.at = heldTop(line, win);
+        lines.push(line);
+      }
+      y = pin ? Math.max(y, dom.getBoundingClientRect(pin).bottom) + 2 : y + step;
     }
-    line.at = heldTop(line);
-    return S.held = line;
+    S.held = lines.length ? {lines, y: win.scrollY} : null;
+    return !!S.held;
   }
-  function hold(line) {
-    const win = frame.contentWindow, by = heldTop(line) - line.at;
-    if (Math.abs(by) > 0.5) win.scrollTo({left: win.scrollX, top: win.scrollY + by, behavior: "instant"});
-    line.y = win.scrollY;
+  function hold(win) {
+    for (const line of S.held.lines) {
+      const top = heldTop(line, win);
+      if (top === null) continue;
+      if (Math.abs(top - line.at) > 0.5) win.scrollTo({left: win.scrollX, top: win.scrollY + top - line.at, behavior: "instant"});
+      break;
+    }
+    S.held.y = win.scrollY;
   }
   /** The reader has scrolled, unless the page stands where `hold` put it. */
   function letGo(win) {
@@ -1453,9 +1519,9 @@
   /** The text and the divider cover this many of the screen's pixels at the left. The page begins after them. */
   function cover(pixels) {
     covered = pixels;
-    const line = held();
+    const win = frame.contentWindow, holds = held(win);
     document.body.style.marginLeft = covered / devicePixelRatio + "px";
-    if (line) hold(line);
+    if (holds) hold(win);
   }
   // Zoom or another screen changes how many of the screen's pixels one of the page's stands for.
   (function watch() {
