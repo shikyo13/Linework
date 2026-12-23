@@ -143,22 +143,25 @@ impl<H: Copy + Default> Drop for CloseOnPanic<'_, H> {
     }
 }
 
-/// Reads the lines that start in `start..end` into `buffer`; None when there are none.
+/// Reads the lines that start in `start..end` into `buffer`; None when there
+/// are none. What an earlier piece left in `buffer` is written over, because
+/// clearing it first would take half as long as reading.
 fn lines_of<'b>(file: &File, len: u64, start: u64, end: u64, buffer: &'b mut Vec<u8>) -> io::Result<Option<Lines<'b>>> {
     // From the byte before, which ends a line when one starts exactly at `start`.
     let base = start.saturating_sub(1);
-    let fill = |buffer: &mut Vec<u8>, to: u64| -> io::Result<()> {
-        let have = buffer.len();
-        buffer.resize((to.min(len) - base) as usize, 0);
-        let wanted = buffer.len() - have;
-        if read_at(file, base + have as u64, &mut buffer[have..])? != wanted {
+    // Reads on from `have` bytes up to `to` in the file, and returns how many there are then.
+    let fill = |buffer: &mut Vec<u8>, have: usize, to: u64| -> io::Result<usize> {
+        let wanted = (to.min(len) - base) as usize;
+        if buffer.len() < wanted {
+            buffer.resize(wanted, 0);
+        }
+        if read_at(file, base + have as u64, &mut buffer[have..wanted])? != wanted - have {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file became shorter while it was read"));
         }
-        Ok(())
+        Ok(wanted)
     };
-    buffer.clear();
     let mut reach = REACH;
-    fill(buffer, end + reach as u64)?;
+    let mut have = fill(buffer, 0, end + reach as u64)?;
     let nominal = (end - base) as usize;
     let from = if start == 0 { 0 } else { memchr::memchr(b'\n', &buffer[..nominal]).map_or(nominal, |at| at + 1) };
     if from >= nominal {
@@ -167,19 +170,18 @@ fn lines_of<'b>(file: &File, len: u64, start: u64, end: u64, buffer: &'b mut Vec
     // The last line is the one that holds the piece's last byte.
     let mut looked = nominal - 1;
     let to = loop {
-        if let Some(at) = memchr::memchr(b'\n', &buffer[looked..]) {
+        if let Some(at) = memchr::memchr(b'\n', &buffer[looked..have]) {
             break looked + at + 1;
         }
-        looked = buffer.len();
-        if base + looked as u64 == len {
-            break looked;
+        looked = have;
+        if base + have as u64 == len {
+            break have;
         }
         reach *= 2;
-        fill(buffer, base + looked as u64 + reach as u64)?;
+        have = fill(buffer, have, base + (have + reach) as u64)?;
     };
     Ok(Some(Lines { text: &buffer[..to], base, from }))
 }
-
 /// A file while its pieces are searched.
 struct Underway<'f, H> {
     path: &'f PathBuf,
