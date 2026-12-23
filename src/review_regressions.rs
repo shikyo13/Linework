@@ -393,6 +393,24 @@ fn scroll_bar_moves_the_text(app: &mut App, dir: &Path) {
     mouse(WM_LBUTTONUP, client(bar).1 - 5);
     assert_eq!(ask(GETFIRSTVISIBLELINE), ask(LINESONSCREEN) - 1, "a page further");
     assert_eq!(msg(bar, windows_sys::Win32::UI::WindowsAndMessaging::SBM_GETPOS, 0, 0), ask(GETFIRSTVISIBLELINE));
+    // Taking the thumb without moving it leaves the text alone, whatever line its pixel stands for.
+    for line in 100..110 {
+        msg(editor, SETFIRSTVISIBLELINE, line, 0);
+        crate::scroll_bar::follow(editor);
+        let thumb = (0..client(bar).1).find(|y| {
+            msg(bar, WM_LBUTTONDOWN, 1, (*y as isize) << 16 | 5);
+            let taken = ask(GETFIRSTVISIBLELINE) == line as isize;
+            msg(bar, WM_LBUTTONUP, 0, 0);
+            msg(editor, SETFIRSTVISIBLELINE, line, 0);
+            crate::scroll_bar::follow(editor);
+            taken
+        });
+        let y = thumb.expect("a place on the thumb");
+        mouse(WM_LBUTTONDOWN, y);
+        mouse(WM_MOUSEMOVE, y);
+        mouse(WM_LBUTTONUP, y);
+        assert_eq!(ask(GETFIRSTVISIBLELINE), line as isize, "pressed, not dragged");
+    }
     // In the preview's divider the thumb scrolls, and all around it is the handle for the width.
     msg(editor, SETFIRSTVISIBLELINE, 0, 0);
     crate::scroll_bar::follow(editor);
