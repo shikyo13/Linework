@@ -362,6 +362,24 @@ fn a_full_list_ends_the_search_of_a_large_file() {
 
 #[cfg(windows)]
 #[test]
+fn large_files_share_the_memory_for_results() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["1.txt", "2.txt", "3.txt"] {
+        fs::write(dir.path().join(name), "a needle in every line of this text\n".repeat(500_000)).unwrap();
+    }
+    let matches = |options: &[&str]| {
+        let mut q = SearchRequest::new(dir.path().into(), words(&[options, &["needle"]].concat()));
+        q.max_hits = usize::MAX;
+        let report = search(&q, &AtomicBool::new(false)).unwrap();
+        assert!(report.truncated);
+        report.hits.len()
+    };
+    // One of the files has more matches than there is room for.
+    assert_eq!(matches(&[]), matches(&["-g", "1.txt"]));
+}
+
+#[cfg(windows)]
+#[test]
 fn a_cancelled_search_leaves_no_gap_in_a_large_file() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("large.txt"), ("a line of this text\n".repeat(11) + "and then a needle\n").repeat(80_000)).unwrap();

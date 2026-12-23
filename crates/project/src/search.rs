@@ -505,14 +505,22 @@ fn search_disk(
             let left = left.into_inner().unwrap_or_else(|e| e.into_inner());
             if !left.is_empty() && !ended() {
                 let found = large::search(job, &left, allowance(), cancel);
+                // What was found is added file by file, so that each file is given only the room the ones before it left.
+                let mut uncut = Vec::new();
+                for (file, found) in left.into_iter().zip(found) {
+                    match found {
+                        Some(found) => files.extend(one(file.path, Some(found))),
+                        None => uncut.push(file.path),
+                    }
+                }
                 // The files that could not be cut are read here, several at a time.
-                let threads = job.settings.threads.unwrap_or_else(linework_search::crew::working_threads).min(left.len());
-                let left = Mutex::new(left.into_iter().zip(found));
-                let next = || left.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let threads = job.settings.threads.unwrap_or_else(linework_search::crew::working_threads).min(uncut.len());
+                let uncut = Mutex::new(uncut.into_iter());
+                let next = || uncut.lock().unwrap_or_else(|e| e.into_inner()).next();
                 let lists = linework_search::crew::run(threads, |_| {
                     let mut done = Vec::new();
-                    while let Some((file, found)) = next() {
-                        done.extend(one(file.path, found));
+                    while let Some(path) = next() {
+                        done.extend(one(path, None));
                     }
                     done
                 });
