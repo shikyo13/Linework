@@ -647,6 +647,7 @@ impl Pane {
     ) -> i32 {
         if open && !self.visible { self.needs_update = true; }
         self.visible = open;
+        PREFERRED.set(None);
         if !open {
             if let Some(view) = &self.web {
                 layout.set(view.h, None);
@@ -662,17 +663,24 @@ impl Pane {
         let Some(view) = &self.web else {
             return 0;
         };
-        let space = (right - left).max(1);
-        let min_width = size(parent, 165).min(space / 2);
-        let ideal = if preferred_width > 0 {
-            size(parent, preferred_width)
-        } else {
-            (space / 2).min(size(parent, 760))
-        };
-        let width = ideal.clamp(min_width, (space - min_width).max(min_width));
+        PREFERRED.set(Some(preferred_width));
+        let width = width_beside(dpi(parent), right - left, preferred_width);
         layout.set(view.h, Some(rect(right - width, top, width, bottom - top)));
         width
     }
+}
+thread_local! { static PREFERRED: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) }; }
+/// The width asked for while the preview is shown, or 0 for the automatic one.
+pub(crate) fn preferred_width() -> Option<i32> {
+    PREFERRED.get()
+}
+/// How wide the preview and its strip are where text and preview share `space` pixels.
+pub(crate) fn width_beside(dpi: i32, space: i32, preferred: i32) -> i32 {
+    let size = |n: i32| n * dpi / 96;
+    let space = space.max(1);
+    let least = size(165).min(space / 2);
+    let ideal = if preferred > 0 { size(preferred) } else { (space / 2).min(size(760)) };
+    ideal.clamp(least, (space - least).max(least))
 }
 pub(crate) fn divider_offset(host: H, x: i32, y: i32) -> Option<i32> {
     use windows_sys::Win32::{
