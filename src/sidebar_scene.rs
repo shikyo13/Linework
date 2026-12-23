@@ -26,6 +26,7 @@ pub(super) struct Content {
     art: Art,
     panes: Vec<(H, [i32; 4], Pixels)>,
     split: Option<i32>,
+    preview: Option<i32>,
 }
 pub(super) struct Pixels {
     width: i32,
@@ -146,6 +147,7 @@ pub(super) fn capture(host: H, side: i32) -> Content {
         art: Art::read(host, side),
         panes,
         split,
+        preview: crate::preview::preferred_width(),
     }
 }
 pub(super) fn restore_sources() {
@@ -273,6 +275,7 @@ pub(super) struct Scene {
     top_right: i32,
     top_end: i32,
     split: Option<i32>,
+    preview: Option<i32>,
     last: Option<i32>,
 }
 fn artwork(
@@ -377,6 +380,7 @@ impl Scene {
                 top_right,
                 top_end,
                 split: data.split,
+                preview: data.preview,
                 last: None,
             })
         }
@@ -427,14 +431,20 @@ impl Scene {
             self.top_end,
         )?;
         let delta = side - c.side;
-        // The left pane's bar moves with the split, and its text ends at the bar.
+        // The preview may give way to the sidebar, and the texts' right edge with it.
+        let preview = |side| self.preview.map_or(0, |p| crate::preview::width_beside(c.dpi, c.width - side, p));
+        let right_delta = preview(c.side) - preview(side);
+        let right = self.panes.iter().map(|p| p.2[2]).max().unwrap_or(0);
+        // A scroll bar moves with the edge it stands at, and so does the text's end beside it.
         let near = c.px(crate::scroll_bar::WIDTH) + 4;
         for (_, v, [l, t, r, b]) in &self.panes {
             let shift = |x: i32| {
                 if (x - c.side).abs() <= 1 {
                     delta
                 } else if self.split.is_some_and(|s| (-near..=4).contains(&(x - s))) {
-                    delta / 2
+                    (delta + right_delta) / 2
+                } else if x >= right - near {
+                    right_delta
                 } else {
                     0
                 }
