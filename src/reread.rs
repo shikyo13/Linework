@@ -2,7 +2,11 @@
 //! bookmarks, folds and Undo stay with the text they belong to.
 use crate::compare;
 use linework_storage::Document;
-use std::{io, sync::atomic::AtomicBool};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+};
 
 /// One place where the new text differs from the old one.
 #[derive(Debug, PartialEq)]
@@ -16,18 +20,20 @@ pub struct Change {
 }
 /// A document and what its file holds now.
 pub struct Reread {
+    /// The file as the tab names it. The document has the name behind links and network drives.
+    pub path: PathBuf,
     pub old: Document,
     pub new: Document,
     /// In order. Only for texts of up to `limit` bytes in the same encoding; others are replaced whole.
     pub changes: Option<Vec<Change>>,
 }
 impl Reread {
-    pub fn read(old: Document, path: &std::path::Path, limit: u64) -> io::Result<Self> {
+    pub fn read(old: Document, path: &Path, limit: u64) -> io::Result<Self> {
         let new = old.reread(path)?;
         let changes = (old.len().max(new.len()) <= limit && old.encoding_name() == new.encoding_name())
             .then(|| changes(&old, &new).ok())
             .flatten();
-        Ok(Self { old, new, changes })
+        Ok(Self { path: path.into(), old, new, changes })
     }
     /// Nothing but the file's time or name on disk is new.
     pub fn same_text(&self) -> bool {

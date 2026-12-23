@@ -1915,13 +1915,10 @@ impl App {
                 if let Some(i) = self.idx(id) {
                     if self.buffers[i].rev == rev && !self.buffers[i].saving {
                         match r {
-                            Ok(new) => {
-                                let old = self.buffers[i].doc.clone();
-                                match self.take_over(i, Reread { old, new, changes: None }) {
-                                    Ok(()) => self.notice("Reopened with another encoding"),
-                                    Err(e) => self.notice(e.to_string()),
-                                }
-                            }
+                            Ok(new) => match self.take_over(i, new) {
+                                Ok(()) => self.notice("Reopened with another encoding"),
+                                Err(e) => self.notice(e.to_string()),
+                            },
                             Err(e) => self.notice(e),
                         }
                     }

@@ -731,14 +731,25 @@ impl Document {
     pub fn is_current(&self, disk: &DiskState) -> bool {
         self.stamp.is_none() || self.stamp == disk.0
     }
-    /// The document as its file is now, in the encoding chosen for it if one was.
+    /// The document as its file is now. An encoding chosen by hand is kept unless
+    /// the file is plainly in another one now.
     pub fn reread(&self, path: &Path) -> io::Result<Self> {
-        let chosen = self.codec_chosen.then_some(self.saved_codec);
-        match Self::open_core(path, chosen) {
-            // The file is in another encoding now.
-            Err(_) if chosen.is_some() => Self::open(path),
-            r => r,
+        if !self.codec_chosen {
+            return Self::open(path);
         }
+        let chosen = Some(self.saved_codec);
+        let [first, second] = if self.saved_codec.native() || self.left_for_unicode(path)? {
+            [None, chosen]
+        } else {
+            [chosen, None]
+        };
+        Self::open_core(path, first).or_else(|e| Self::open_core(path, second).map_err(|_| e))
+    }
+    fn left_for_unicode(&self, path: &Path) -> io::Result<bool> {
+        let file = File::open(path)?;
+        let mut text = vec![0; file.metadata()?.len().min(24 * 1024 * 1024) as usize];
+        read_at(&file, 0, &mut text)?;
+        Ok(self.saved_codec.left_for_unicode(&text))
     }
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
         self.save_internal(path, None)

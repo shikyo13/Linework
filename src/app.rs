@@ -235,7 +235,7 @@ pub enum Worker {
     Info(String),
     /// A sort through lw finished: the job, document, revision, sorted range and result.
     Sorted(u64, u64, u64, Range<u64>, sort_lines::SortResult),
-    Recoded(u64, u64, Result<Document, String>),
+    Recoded(u64, u64, Result<crate::reread::Reread, String>),
     Eol(
         u64,
         u64,
@@ -973,15 +973,7 @@ impl App {
                 e.set_language(&b.lang);
             }
             self.indentation(p, &b.lang);
-            e.send(
-                SETEOLMODE,
-                match b.doc.newline() {
-                    "\r\n" => 0,
-                    "\r" => 1,
-                    _ => 2,
-                },
-                0,
-            );
+            e.send(SETEOLMODE, eol_mode(&b.doc), 0);
             e.send(SETAUTOMATICFOLD, if b.large { 0 } else { 7 }, 0);
             e.send(SETVSCROLLBAR, (!b.large) as usize, 0);
             e.send(SETMARGINTYPEN, 0, if b.large { 4 } else { 1 });
@@ -1335,6 +1327,14 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.tx.wake.close();
+    }
+}
+/// The line ending that Enter puts in, as the editor counts them.
+fn eol_mode(doc: &Document) -> usize {
+    match doc.newline() {
+        "\r\n" => 0,
+        "\r" => 1,
+        _ => 2,
     }
 }
 fn window_bytes(doc: &Document, at: u64) -> io::Result<(u64, Vec<u8>)> {
