@@ -1346,5 +1346,15 @@
     return true;
   }
 
-  window.__lw = {render, options, effects, show, rest, reveal, where, track, peeked};
+  // ---- the part of the page that is in view ----
+  let covered = 0;
+  /** The text and the divider cover this many of the screen's pixels at the left. The page begins after them. */
+  function cover(pixels) {
+    covered = pixels;
+    document.body.style.marginLeft = covered / devicePixelRatio + "px";
+  }
+  // Zooming changes how many of the screen's pixels one of the page's stands for.
+  window.addEventListener("resize", () => cover(covered));
+
+  window.__lw = {render, cover, options, effects, show, rest, reveal, where, track, peeked};
 })();

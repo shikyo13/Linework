@@ -441,6 +441,44 @@ fn scroll_bar_moves_the_text(app: &mut App, dir: &Path) {
     assert_eq!([hit(0, 10), hit(width - 1, 10), hit(width / 2, height - 5)], [HTTRANSPARENT; 3]);
     app.layout();
 }
+/// The part of a control that Windows still wants painted.
+fn unpainted(h: H) -> RECT {
+    let mut part = rect(0, 0, 0, 0);
+    unsafe { windows_sys::Win32::Graphics::Gdi::GetUpdateRect(hwnd(h), &mut part, 0) };
+    part
+}
+/// Windows carries the old picture of a control along when it grows. The
+/// status bar then showed its texts twice after maximizing.
+fn status_texts_are_drawn_anew(app: &mut App) {
+    let (width, height) = client(app.h);
+    let window = hwnd(app.h);
+    let grow = |by: i32| unsafe {
+        SetWindowPos(window, null_mut(), 0, 0, 1200 + by, 800 + by, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+    grow(300);
+    assert!(client(app.h).0 > width && client(app.h).1 > height);
+    for text in [app.status_left, app.status_right] {
+        unsafe { windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd(text), null()) };
+    }
+    app.layout();
+    for text in [app.status_left, app.status_right] {
+        let (part, whole) = (unpainted(text), client(text));
+        assert_eq!((part.left, part.top, part.right, part.bottom), (0, 0, whole.0, whole.1));
+    }
+    grow(0);
+    app.layout();
+}
+/// A moving mouse keeps Windows from painting. Each step of a divider drag has to do it.
+fn divider_drag_paints_every_step(app: &mut App) {
+    let parts = [app.edit().hwnd(), app.scroll[app.active], app.status_left];
+    let preferred = app.prefs.preview_width;
+    parts.into_iter().for_each(invalidate);
+    assert!(parts.iter().all(|h| unpainted(*h).right > 0));
+    events::push(events::Event::PreviewWidth(client(app.h).0 - 400, false));
+    app.dispatch_pending();
+    assert!(parts.iter().all(|h| unpainted(*h).right == 0));
+    app.prefs.preview_width = preferred;
+}
 fn paged_filter_and_native_controls(app: &mut App, dir: &Path) {
     let path = dir.join("paged.txt");
     let prefix = b"header\nhidden sentinel\nTarget after fold\n";
@@ -597,6 +635,8 @@ fn real_window_checkpoints_packages_folds_and_accessible_controls() {
     bookmarks_and_preferences(&mut app, dir.path());
     disk_change_regressions::changed_files(&mut app, dir.path());
     scroll_bar_moves_the_text(&mut app, dir.path());
+    status_texts_are_drawn_anew(&mut app);
+    divider_drag_paints_every_step(&mut app);
     paged_filter_and_native_controls(&mut app, dir.path());
     crate::npp::shutdown(&mut app);
     destroy(app.h);

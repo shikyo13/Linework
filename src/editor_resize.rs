@@ -2,9 +2,11 @@
 //! divider drag, commit the actual HWND geometry immediately and defer that
 //! GPU resize until the editor is about to paint its new viewport.
 use crate::{events, win::*};
+use linework_editor::sci::{SCI_STYLEGETBACK, STYLE_DEFAULT};
 use std::cell::Cell;
 use windows_sys::Win32::{
     Foundation::HWND,
+    Graphics::Gdi::*,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
@@ -22,6 +24,21 @@ pub(crate) fn install(h: H) {
         }
     }
 }
+/// What a wider editor uncovers still shows what stood there before, such as the
+/// divider. Give it the page's color at once, as the text itself takes a moment.
+fn clear_uncovered(h: H) {
+    unsafe {
+        let part = CreateRectRgn(0, 0, 0, 0);
+        if GetUpdateRgn(hwnd(h), part, 0) > NULLREGION {
+            let dc = GetDC(hwnd(h));
+            SelectClipRgn(dc, part);
+            let (width, height) = client(h);
+            fill(dc, rect(0, 0, width, height), msg(h, SCI_STYLEGETBACK, STYLE_DEFAULT as usize, 0) as u32);
+            ReleaseDC(hwnd(h), dc);
+        }
+        DeleteObject(part);
+    }
+}
 unsafe extern "system" fn proc(
     h: HWND,
     m: u32,
@@ -35,6 +52,7 @@ unsafe extern "system" fn proc(
         match m {
             WM_SIZE if events::divider_dragging() && APPLYING.get() != h as H => {
                 s.size.set(Some((w, l)));
+                clear_uncovered(h as H);
                 invalidate(h as H);
                 return 0;
             }
@@ -49,7 +67,7 @@ unsafe extern "system" fn proc(
                 }
             }
             WM_SIZE => s.size.set(None),
-            WM_NCHITTEST if crate::preview::on_divider(h as H, l) => return HTTRANSPARENT as isize,
+            WM_NCHITTEST if crate::divider::is_over(h as H, l) => return HTTRANSPARENT as isize,
             WM_NCDESTROY => {
                 RemoveWindowSubclass(h, Some(proc), id);
                 drop(Box::from_raw(data as *mut State));

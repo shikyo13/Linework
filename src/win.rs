@@ -253,6 +253,14 @@ impl WindowLayout {
             self.changes.push((h, target, flags));
         }
     }
+    /// Like `set`, for a control whose text depends on its size. Windows would
+    /// carry the old picture along and have only the added part drawn.
+    pub fn set_anew(&mut self, h: H, bounds: Option<RECT>) {
+        self.set(h, bounds);
+        if let Some((_, _, flags)) = self.changes.last_mut().filter(|change| change.0 == h) {
+            *flags |= SWP_NOCOPYBITS;
+        }
+    }
     pub fn redraw(&mut self, h: H) {
         self.redraw.push(h);
     }

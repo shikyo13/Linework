@@ -48,6 +48,10 @@ struct Shown {
 }
 struct State {
     h: H,
+    /// How much of the page the text and the divider cover at its left, and what the page knows of it.
+    cover: i32,
+    told: Option<i32>,
+    telling: bool,
     controller: Option<ICoreWebView2Controller>,
     ready: bool,
     /// The loaded page has its engine. False again after every navigation.
@@ -66,8 +70,13 @@ struct State {
     /// The newest two mapped pages: the one on screen and the one replacing it.
     pages: VecDeque<Shown>,
 }
+/// The page's window reaches from the right edge of the main window as far as
+/// the screen is wide, and a drag of the divider leaves it where it is. The
+/// browser draws a window from its left edge, a little later than Windows moves
+/// it: with an edge that moved, every step would open a gap at the right.
 pub(super) struct View {
     pub h: H,
+    divider: H,
     state: Shared,
 }
 pub(super) fn cue_json(cues: &PreviewCues) -> serde_json::Value {
@@ -82,19 +91,23 @@ pub(super) fn cue_json(cues: &PreviewCues) -> serde_json::Value {
 impl View {
     pub fn create(parent: H, light: bool) -> Option<Self> {
         register("LineworkDocumentPreview", Some(proc)).ok()?;
+        let divider = crate::divider::create(parent)?;
         let h = child(
             parent,
             760,
             "LineworkDocumentPreview",
             "Document preview",
-            // The text's scroll bar stands on the strip.
-            WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            // It paints its ground below the page too, for whatever comes to light there.
+            WS_CLIPSIBLINGS,
         );
         if h == 0 {
             return None;
         }
         let state = Rc::new(RefCell::new(State {
             h,
+            cover: 0,
+            told: None,
+            telling: false,
             controller: None,
             ready: false,
             installed: false,
@@ -121,7 +134,34 @@ impl View {
         if let Err(e) = start(&state) {
             fail(&state, e);
         }
-        Some(Self { h, state })
+        Some(Self { h, divider, state })
+    }
+    pub fn hide(&self, layout: &mut WindowLayout) {
+        layout.set(self.divider, None);
+        layout.set(self.h, None);
+    }
+    /// Put the divider and, right of it, the visible part of the page into `room`.
+    pub fn place(&self, layout: &mut WindowLayout, parent: H, room: RECT) {
+        let strip = size(parent, crate::frame::DIVIDER);
+        let height = room.bottom - room.top;
+        layout.set(self.divider, Some(rect(room.left, room.top, strip, height)));
+        let width = screen_width(parent).max(room.right);
+        layout.set(self.h, Some(rect(room.right - width, room.top, width, height)));
+        let cover = width - (room.right - room.left - strip);
+        let before = std::mem::replace(&mut self.state.borrow_mut().cover, cover);
+        if before == cover {
+            return;
+        }
+        unsafe {
+            // The covered part shows and takes nothing. Windows frees the region.
+            let far = i16::MAX as i32;
+            SetWindowRgn(hwnd(self.h), CreateRectRgn(cover, 0, far, far), 1);
+        }
+        if cover > before && crate::events::divider_dragging() {
+            // The page itself is hidden one picture later than its window. Moved now, the divider would be below it.
+            crate::divider::wait_for_picture();
+        }
+        tell_cover(&self.state);
     }
     pub fn switch_document(&self, id: u64, path: &Option<PathBuf>) {
         let mut s = self.state.borrow_mut();
@@ -458,16 +498,50 @@ fn background(c: &ICoreWebView2Controller, light: bool) {
         }
     }
 }
-/// The strip between the source and the preview, at the left edge of the preview's window.
-pub(super) fn edge(h: H) -> i32 {
-    size(h, crate::frame::DIVIDER)
+fn screen_width(h: H) -> i32 {
+    unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONEAREST), &mut info);
+        info.rcMonitor.right - info.rcMonitor.left
+    }
+}
+/// The page keeps its text clear of what covers it. One message is on its way
+/// at a time, and the newest place follows it.
+fn tell_cover(shared: &Shared) {
+    let mut s = shared.borrow_mut();
+    if !s.installed || s.telling || s.told == Some(s.cover) {
+        return;
+    }
+    let Some(c) = s.controller.clone() else { return };
+    let cover = s.cover;
+    s.telling = true;
+    drop(s);
+    let weak = Rc::downgrade(shared);
+    let done = ExecuteScriptCompletedHandler::create(Box::new(move |result, _| {
+        let Some(s) = weak.upgrade() else { return Ok(()) };
+        s.borrow_mut().telling = false;
+        if result.is_ok() {
+            s.borrow_mut().told = Some(cover);
+            tell_cover(&s);
+        }
+        Ok(())
+    }));
+    let script = wide(&cover_script(cover));
+    let sent = unsafe { c.CoreWebView2().and_then(|v| v.ExecuteScript(PCWSTR(script.as_ptr()), &done)) };
+    if sent.is_err() {
+        shared.borrow_mut().telling = false;
+    }
+}
+fn cover_script(cover: i32) -> String {
+    format!("window.__lw&&window.__lw.cover({cover});")
 }
 fn bounds(c: &ICoreWebView2Controller, h: H) {
     let (w, ht) = client(h);
     if w > 0 && ht > 0 {
         unsafe {
             let _ = c.SetBounds(ComRect {
-                left: edge(h),
+                left: 0,
                 top: 0,
                 right: w,
                 bottom: ht,
@@ -634,6 +708,7 @@ fn configure(
                     let mut state = s.borrow_mut();
                     state.ready = ok.as_bool();
                     state.installed = false;
+                    state.told = None;
                     if state.script.is_some() {
                         state.applied = state.generation.wrapping_sub(1);
                         state.retries = 0;
@@ -697,10 +772,10 @@ fn flush(shared: &Shared) {
     };
     // The first update after a page load brings the engine with it, in one
     // script, so a render can never run ahead of its own engine.
-    let script = if s.installed {
-        wide(render)
-    } else {
-        wide(&format!("{ENGINE}\n{render}"))
+    let cover = (!s.installed).then_some(s.cover);
+    let script = match cover {
+        None => wide(render),
+        Some(cover) => wide(&format!("{ENGINE}\n{}\n{render}", cover_script(cover))),
     };
     let generation = s.generation;
     s.busy = true;
@@ -718,20 +793,27 @@ fn flush(shared: &Shared) {
         let drawn = result.is_ok() && value == "true";
         if drawn {
             state.installed = true;
+            if cover.is_some() {
+                state.told = cover;
+            }
         }
         if generation != state.generation {
             drop(state);
+            tell_cover(&s);
             flush(&s);
             return Ok(());
         }
         if drawn {
             state.applied = generation;
             let c = if state.shown { None } else { state.controller.clone() };
+            let h = state.h;
             drop(state);
+            tell_cover(&s);
             if let Some(c) = c {
                 unsafe {
                     if c.SetIsVisible(true).is_ok() {
                         s.borrow_mut().shown = true;
+                        invalidate(h);
                     }
                 }
             }
@@ -775,16 +857,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 0
             }
             WM_ERASEBKGND => 1,
-            // The strip is the handle that changes the width, which is the parent's.
-            WM_NCHITTEST => {
-                let mut pt = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
-                ScreenToClient(h, &mut pt);
-                if pt.x < edge(h as H) {
-                    HTTRANSPARENT as isize
-                } else {
-                    DefWindowProcW(h, m, w, l)
-                }
-            }
             WM_PAINT => {
                 let mut ps = std::mem::zeroed();
                 let dc = BeginPaint(h, &mut ps);
@@ -792,19 +864,20 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 let colors = colors(s.light);
                 let (w, ht) = client(h as H);
                 fill(dc, ps.rcPaint, colors.bg);
-                fill(dc, rect(0, 0, edge(h as H), ht), colors.panel);
-                let pad = size(h as H, 16);
-                let left = edge(h as H) + pad;
-                label(
-                    dc,
-                    rect(left, pad, (w - left - pad).max(0), ht.min(size(h as H, 88))),
-                    &s.status,
-                    colors.dim,
-                    size(h as H, 13),
-                    400,
-                    false,
-                    DT_WORDBREAK,
-                );
+                if !s.shown {
+                    let pad = size(h as H, 16);
+                    let left = s.cover + pad;
+                    label(
+                        dc,
+                        rect(left, pad, (w - left - pad).max(0), ht.min(size(h as H, 88))),
+                        &s.status,
+                        colors.dim,
+                        size(h as H, 13),
+                        400,
+                        false,
+                        DT_WORDBREAK,
+                    );
+                }
                 EndPaint(h, &ps);
                 0
             }
