@@ -243,13 +243,17 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
                 }
                 0
             }
-            WM_MOUSEMOVE if HANDING_OVER.get() => {
+            // Also what was on its way here when the grip took the mouse.
+            WM_MOUSEMOVE if HANDING_OVER.get() || crate::edge_drag::captured() => {
                 crate::edge_drag::carry(l as i16 as i32);
                 0
             }
-            WM_LBUTTONUP if HANDING_OVER.take() => {
+            WM_LBUTTONUP if HANDING_OVER.take() || crate::edge_drag::captured() => {
                 crate::edge_drag::drop_at(l as i16 as i32);
-                windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                // The grip lets go by itself, at the place it was just told.
+                if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == h {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                }
                 0
             }
             // The grip has the mouse now.
