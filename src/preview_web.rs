@@ -87,7 +87,8 @@ impl View {
             760,
             "LineworkDocumentPreview",
             "Document preview",
-            WS_CLIPCHILDREN,
+            // The text's scroll bar stands on the strip.
+            WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         );
         if h == 0 {
             return None;
@@ -459,7 +460,7 @@ fn background(c: &ICoreWebView2Controller, light: bool) {
 }
 /// The strip between the source and the preview, at the left edge of the preview's window.
 pub(super) fn edge(h: H) -> i32 {
-    size(h, 13)
+    size(h, crate::frame::DIVIDER)
 }
 fn bounds(c: &ICoreWebView2Controller, h: H) {
     let (w, ht) = client(h);

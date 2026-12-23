@@ -5,15 +5,17 @@ use crate::{surface::Surface, win::*};
 use linework_editor::sci::*;
 use std::cell::Cell;
 use windows_sys::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, POINT},
     Graphics::Gdi::*,
     UI::{Controls::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
-/// The room a bar takes beside its editor.
+/// The room a bar takes where there is no divider for it.
 pub(crate) const WIDTH: i32 = 14;
-const THUMB: i32 = 7;
-/// Between the thumb and what stands right of the bar.
+const THUMB: i32 = 5;
+/// The thumb under the mouse. In the preview's divider this is what takes it; around it is the handle.
+const THUMB_HOT: i32 = 9;
+/// At both ends of the track, and right of the thumb outside a divider.
 const GAP: i32 = 2;
 const SHORTEST: i32 = 28;
 /// The bars' control ids follow the editors' at this distance.
@@ -29,8 +31,20 @@ pub(crate) struct Range {
     pub last: i32,
     pub page: i32,
 }
+/// What a bar stands on.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Ground {
+    /// The text's own page, at its right edge.
+    #[default]
+    Page,
+    /// The divider between two texts.
+    Divider,
+    /// The divider before the preview, which is also the handle for the preview's width.
+    Handle,
+}
 #[derive(Default)]
 struct State {
+    ground: Cell<Ground>,
     /// The bar moves through a paged file. Linework sets its place and answers its messages.
     paged: Cell<bool>,
     range: Cell<Range>,
@@ -60,6 +74,11 @@ fn neighbor(h: H, distance: i32) -> H {
     unsafe { GetDlgItem(GetParent(hwnd(h)), GetDlgCtrlID(hwnd(h)) + distance) as H }
 }
 
+pub(crate) fn stand_on(bar: H, ground: Ground) {
+    if state(bar).is_some_and(|s| s.ground.replace(ground) != ground) {
+        invalidate(bar);
+    }
+}
 /// A paged file shows its place in the whole file, any other the lines in view.
 pub(crate) fn set_paged(bar: H, paged: bool) {
     if let Some(s) = state(bar) {
@@ -115,18 +134,34 @@ fn thumb(h: H, s: &State) -> Option<(i32, i32)> {
     );
     Some((gap + top, height))
 }
+/// The left edge of a thumb of this width: in the middle of a divider, or near the right edge of the page.
+fn left(h: H, s: &State, width: i32) -> i32 {
+    let room = client(h).0 - width;
+    if s.ground.get() == Ground::Page { room - size(h, GAP) } else { room / 2 }
+}
+/// Whether the point is on the thumb as it is under the mouse.
+fn on_thumb(h: H, s: &State, at: POINT) -> bool {
+    let width = size(h, THUMB_HOT);
+    let left = left(h, s, width);
+    thumb(h, s).is_some_and(|(top, height)| {
+        (left..left + width).contains(&at.x) && (top..top + height).contains(&at.y)
+    })
+}
 fn paint(h: H, s: &State, dc: HDC) {
     let (w, ht) = client(h);
-    let page = msg(neighbor(h, -FROM_EDITOR), SCI_STYLEGETBACK, STYLE_DEFAULT as usize, 0);
-    fill(dc, rect(0, 0, w, ht), page as u32);
+    let colors = colors(LIGHT.get());
+    let ground = if s.ground.get() == Ground::Page {
+        msg(neighbor(h, -FROM_EDITOR), SCI_STYLEGETBACK, STYLE_DEFAULT as usize, 0) as u32
+    } else {
+        colors.panel
+    };
+    fill(dc, rect(0, 0, w, ht), ground);
     if let Some((top, height)) = thumb(h, s) {
-        let colors = colors(LIGHT.get());
-        let bright = s.hot.get() || s.held.get().is_some();
-        let width = size(h, THUMB);
-        let left = w - size(h, GAP) - width;
+        let hot = s.hot.get() || s.held.get().is_some();
+        let (width, color) = if hot { (THUMB_HOT, colors.bar_hot) } else { (THUMB, colors.bar) };
+        let width = size(h, width);
         // In real pixels. A shape is drawn half a pixel inside its bounds on every side.
-        Surface::new(dc, 96).round(left - 1, top - 1, width + 1, height + 1, width / 2,
-            if bright { colors.bar_hot } else { colors.bar }, None);
+        Surface::new(dc, 96).round(left(h, s, width) - 1, top - 1, width + 1, height + 1, width / 2, color, None);
     }
 }
 
@@ -185,6 +220,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize, id: usize, d
                 return 0;
             }
             WM_ERASEBKGND => return 1,
+            // Around the thumb the mouse goes to the main window, which changes the preview's width.
+            WM_NCHITTEST if s.ground.get() == Ground::Handle => {
+                let mut at = POINT { x: l as i16 as i32, y };
+                ScreenToClient(h, &mut at);
+                return if on_thumb(bar, s, at) { HTCLIENT as isize } else { HTTRANSPARENT as isize };
+            }
+            WM_SETCURSOR => {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+                return 1;
+            }
             WM_SIZE => {
                 invalidate(bar);
                 return 0;

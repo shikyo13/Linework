@@ -166,7 +166,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             WM_MOUSEWHEEL => {
                 // The map shows the active editor, so the wheel over the map
                 // scrolls that editor exactly as it does over the text.
-                events::push(Event::MapWheel(w, l));
+                events::push(Event::TextWheel(w, l));
                 0
             }
             READY => {

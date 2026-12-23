@@ -102,8 +102,8 @@ pub enum Event {
     Close,
     MapJump(u32),
     MapReady,
-    /// The wheel turned over the document map: the message's two parameters.
-    MapWheel(usize, isize),
+    /// The wheel turned beside the text, over the document map or the divider: the message's two parameters.
+    TextWheel(usize, isize),
     Hit(frame::Hit, i32, i32),
     SideOpen,
     Scroll(usize, u32, i32),
@@ -271,6 +271,10 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
                     y: (l >> 16) as i16 as i32,
                 };
                 windows_sys::Win32::Graphics::Gdi::ScreenToClient(h, &mut pt);
+                if crate::preview::divider_offset(host, pt.x, pt.y).is_some() {
+                    push(Event::TextWheel(w, l));
+                    return 0;
+                }
                 let left = frame::FRAME.with_borrow(|f| {
                     size(host, if f.sidebar { f.sidebar_width } else { frame::RAIL })
                 });

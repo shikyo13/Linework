@@ -272,7 +272,8 @@ fn measure(editor: H) -> Option<Seen> {
     let rows = msg(editor, s::SCI_WRAPCOUNT, line as usize, 0).max(1) as i32;
     let top = msg(editor, s::SCI_POINTYFROMPOSITION, 0, line_start) as i32;
     let (a, b) = (top.max(0), (top + rows * height).min(bottom));
-    let band = (b > a && width > margins).then(|| screen(margins, a, width - margins, b - a));
+    let end = width - msg(editor, s::SCI_GETMARGINRIGHT, 0, 0) as i32;
+    let band = (b > a && end > margins).then(|| screen(margins, a, end - margins, b - a));
     Some(Seen {
         editor,
         document: msg(editor, s::SCI_GETDOCPOINTER, 0, 0),

@@ -145,6 +145,8 @@ pub const TABS: i32 = 41;
 pub const FOOT: i32 = 29;
 pub const RAIL: i32 = 48;
 pub const ROW: i32 = 29;
+/// The strip between two texts, and between text and preview. The scroll bar of the text before it stands inside.
+pub const DIVIDER: i32 = 17;
 /// The room at the right end of the tab bar for its buttons: new file and split always, Preview for
 /// a file that has one, and Effects beside it.
 pub fn tab_reserve(preview: bool, effects: bool) -> i32 {
