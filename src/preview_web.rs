@@ -428,6 +428,7 @@ fn fail(shared: &Shared, err: windows::core::Error) {
         "Preview could not start. Check the Microsoft Edge WebView2 Runtime. ({:#x})",
         err.code().0
     );
+    s.shown = false;
     if s.h != 0 {
         let (h, message) = (s.h, s.status.clone());
         drop(s);
