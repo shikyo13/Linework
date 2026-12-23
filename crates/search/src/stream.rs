@@ -31,8 +31,23 @@ pub enum Read<'a> {
     /// Its bytes: all of them when `complete`, otherwise a head that holds a
     /// zero byte. `text` turns them into the text to search.
     Bytes { bytes: &'a [u8], complete: bool },
+    /// It is over 16 MiB and was left to the caller, as `Options::leave_large` asks.
+    Large,
     /// It could not be read, with Windows' error code.
     Failed(u32),
+}
+
+/// How the files are read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// The most threads to use; 0 for as many as suit reading.
+    pub threads: usize,
+    /// Read a file whose head holds a zero byte to its end too.
+    pub whole: bool,
+    /// Give a file over 16 MiB as `Read::Large` instead of its bytes, so that it
+    /// is never in memory whole. Without `whole`, one with a zero byte in its
+    /// head still comes as that head: the ones left all look like text.
+    pub leave_large: bool,
 }
 
 /// How far a search is, readable from any thread while it runs.
@@ -52,19 +67,17 @@ pub struct Totals {
     pub failed: u64,
 }
 
-/// Reads `files` on up to `threads` threads (0 for as many as suit reading) and
-/// calls `visit` with each file's number and bytes on the thread that read it.
-/// Files are started in the order of the list and may finish in any order.
+/// Reads `files` on several threads and calls `visit` with each file's number
+/// and bytes on the thread that read it. Files are started in the order of the
+/// list and may finish in any order.
 ///
-/// With `whole`, a file whose head holds a zero byte is read to its end too.
 /// Once `stop` is set no further file is started and one being read is given up
 /// without a visit; the call returns when the visits under way have ended.
-pub fn stream(
-    files: &dyn Files, threads: usize, whole: bool, stop: &AtomicBool, progress: &Progress, visit: &(dyn Fn(usize, Read<'_>) + Sync),
-) -> Totals {
+pub fn stream(files: &dyn Files, options: Options, stop: &AtomicBool, progress: &Progress, visit: &(dyn Fn(usize, Read<'_>) + Sync)) -> Totals {
+    let Options { threads, whole, leave_large } = options;
     let count = files.len();
     let threads = if threads == 0 { crew::reading_threads() } else { threads };
-    let reader = Reader { whole, sizes_fresh: false, leave_large: false, stop, bytes: &progress.bytes, turns: Turns::default() };
+    let reader = Reader { whole, sizes_fresh: false, leave_large, stop, bytes: &progress.bytes, turns: Turns::default() };
     let next = AtomicUsize::new(0);
     let parts = crew::run(threads.min(count), |member| {
         let mut totals = Totals::default();
@@ -82,7 +95,8 @@ pub fn stream(
             let read = match &reached {
                 Ok(Reached::End { .. }) => Read::Bytes { bytes: &content, complete: true },
                 Ok(Reached::Head) => Read::Bytes { bytes: &content, complete: false },
-                Ok(Reached::Large | Reached::Stopped) => break,
+                Ok(Reached::Large) => Read::Large,
+                Ok(Reached::Stopped) => break,
                 Err(code) => {
                     totals.failed += 1;
                     Read::Failed(*code)
@@ -158,9 +172,10 @@ mod tests {
         }
         listed.push((folders.0[1].join("not there.txt"), 10));
         let (got, progress) = (Mutex::new(vec![None; listed.len()]), Progress::default());
-        let totals = stream(&Listed(listed), 0, false, &AtomicBool::new(false), &progress, &|i, read| {
+        let totals = stream(&Listed(listed), Options::default(), &AtomicBool::new(false), &progress, &|i, read| {
             let read = match read {
                 Read::Bytes { bytes, complete } => Ok((bytes.to_vec(), complete)),
+                Read::Large => panic!("left to the caller"),
                 Read::Failed(code) => Err(code),
             };
             assert!(got.lock().unwrap()[i].replace(read).is_none(), "a file came twice");
@@ -183,7 +198,7 @@ mod tests {
         bytes[1000] = 0;
         let listed = Listed(vec![(folders.write(0, "binary", &bytes), 200_000)]);
         for whole in [false, true] {
-            stream(&listed, 1, whole, &AtomicBool::new(false), &Progress::default(), &|_, read| {
+            stream(&listed, Options { whole, ..Options::default() }, &AtomicBool::new(false), &Progress::default(), &|_, read| {
                 let Read::Bytes { bytes, complete } = read else { panic!("not read") };
                 assert_eq!((complete, bytes.len() == 200_000), (whole, whole));
                 assert!(text(bytes, complete).is_none());
@@ -192,12 +207,45 @@ mod tests {
     }
 
     #[test]
+    fn large_files_that_look_like_text_are_left_to_the_caller_when_asked() {
+        const LARGE: usize = read::LARGE as usize;
+        let folders = Folders::new("large");
+        let text = vec![b'a'; LARGE + 1];
+        let mut binary = text.clone();
+        binary[1000] = 0;
+        let listed = [
+            (folders.write(0, "text", &text), text.len() as u64),
+            (folders.write(1, "grown", &text), 10),
+            (folders.write(0, "binary", &binary), binary.len() as u64),
+            (folders.write(1, "at the limit", &text[..LARGE]), LARGE as u64),
+            (folders.write(0, "shrunk", b"short"), text.len() as u64),
+        ];
+        let (listed, progress) = (Listed(listed.to_vec()), Progress::default());
+        for leave_large in [false, true] {
+            let got = Mutex::new([None; 5]);
+            let totals = stream(&listed, Options { leave_large, ..Options::default() }, &AtomicBool::new(false), &progress, &|i, read| {
+                got.lock().unwrap()[i] = Some(match read {
+                    Read::Bytes { bytes, complete } => (bytes.len(), complete),
+                    Read::Large => (0, false),
+                    Read::Failed(code) => panic!("error {code}"),
+                });
+            });
+            let left = if leave_large { (0, false) } else { (LARGE + 1, true) };
+            let head = got.lock().unwrap()[2].unwrap().0;
+            assert!(head < LARGE);
+            assert_eq!(got.into_inner().unwrap(), [left, left, (head, false), (LARGE, true), (5, true)].map(Some));
+            assert_eq!(totals, Totals { files: 5, failed: 0 });
+        }
+        assert_eq!(progress.files.into_inner(), 10);
+    }
+
+    #[test]
     fn stopping_ends_the_search_without_starting_further_files() {
         let folders = Folders::new("stop");
         let listed = Listed((0..2000).map(|i| (folders.write(i % 2, &format!("{i}.txt"), b"text"), 4)).collect());
         let (stop, progress) = (AtomicBool::new(false), Progress::default());
         let seen = AtomicUsize::new(0);
-        let totals = stream(&listed, 4, false, &stop, &progress, &|_, _| {
+        let totals = stream(&listed, Options { threads: 4, ..Options::default() }, &stop, &progress, &|_, _| {
             if seen.fetch_add(1, Ordering::Relaxed) == 20 {
                 stop.store(true, Ordering::Relaxed);
             }
@@ -213,7 +261,7 @@ mod tests {
         let listed = Listed(vec![(path, 4); 100_000]);
         let began = Instant::now();
         let ended = std::panic::catch_unwind(|| {
-            stream(&listed, 4, false, &AtomicBool::new(false), &Progress::default(), &|i, _| assert!(i != 10, "planted"));
+            stream(&listed, Options { threads: 4, ..Options::default() }, &AtomicBool::new(false), &Progress::default(), &|i, _| assert!(i != 10, "planted"));
         });
         assert!(ended.is_err());
         assert!(began.elapsed() < Duration::from_secs(5));

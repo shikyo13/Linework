@@ -147,7 +147,7 @@ impl Reader<'_> {
                     return Ok(Reached::Head);
                 }
                 if size > LARGE {
-                    if self.leave_large {
+                    if self.leave_large && got == HEAD {
                         return Ok(Reached::Large);
                     }
                     turn = self.turns.wait();
@@ -162,6 +162,10 @@ impl Reader<'_> {
             }
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(Reached::Stopped);
+            }
+            // With sizes that may be old, a file can turn out to be large only now.
+            if self.leave_large && !self.sizes_fresh && into.len() as u64 > LARGE {
+                return Ok(Reached::Large);
             }
             want = if got == want && into.len() < expected { (expected - into.len()).min(BLOCK) } else { into.len().clamp(HEAD, BLOCK) };
         }
