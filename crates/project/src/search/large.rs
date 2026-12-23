@@ -5,7 +5,7 @@
 //! match as ever.
 use super::*;
 use linework_search::pieces::{self, Lines, Next, Search};
-use std::sync::atomic::AtomicUsize;
+use std::sync::{atomic::AtomicUsize, OnceLock};
 
 /// A file whose text is its bytes, as far as its start tells.
 pub(super) struct LargeFile {
@@ -18,8 +18,10 @@ pub(super) struct SearchedFile {
     pub pieces: Vec<PieceFound>,
     /// The state of the file before it was read.
     pub stamp: Stamp,
-    /// Its state right after all of it was read; None when not all was.
+    /// The state of the file at its path right after all of it was searched; None when not all was.
     pub after: Option<Stamp>,
+    /// For a replacement, the hash of a file with matches of which all was searched.
+    pub digest: Option<blake3::Hash>,
 }
 
 impl LargeFile {
@@ -38,6 +40,9 @@ struct LargeSearch<'a> {
     /// Matches and memory of all the pieces so far.
     hits: AtomicUsize,
     memory: AtomicUsize,
+    /// Which files have a match, and the hashes of those that are done.
+    matched: Vec<AtomicBool>,
+    digests: Vec<OnceLock<blake3::Hash>>,
 }
 
 impl Search for LargeSearch<'_> {
@@ -63,13 +68,25 @@ impl Search for LargeSearch<'_> {
         scan.position = at_line(lines.start(), 1 + before);
         let mut searcher = self.job.plan.searcher(None).starting_at(lines.start(), before);
         searcher.piece(lines.text, lines.base, lines.from, lines.text.len(), true, &mut Piece { scan: &mut scan, buf: lines.text, base: lines.base });
+        if !scan.hits.is_empty() {
+            self.matched[file].store(true, Ordering::Relaxed);
+        }
         let hits = self.hits.fetch_add(scan.hits.len(), Ordering::Relaxed) + scan.hits.len();
         let memory = self.memory.fetch_add(scan.memory, Ordering::Relaxed) + scan.memory;
         let full = scan.truncated || hits > self.allowance.hits || memory > self.allowance.memory;
         let filled = scan.truncated.then_some(self.allowance);
         let FileScan { hits, lines: rows, matched_lines, memory, .. } = scan;
-        let found = PieceFound { start: lines.start(), end: at_line(lines.end(), 1 + before + held), hits, lines: rows, matched_lines, memory, filled };
+        let found = PieceFound { start: lines.start(), end: at_line(lines.end(), 1 + before + held), hits, lines: rows, matched_lines, memory, filled, cancelled: self.cancel.load(Ordering::Relaxed) };
         (Some(found), if full { Next::Nothing } else { Next::RestOfFile })
+    }
+
+    /// Hashes a file as soon as it is done, so that cancelling the search keeps the files before it.
+    fn finished(&self, file: usize) {
+        if self.job.req.replacement.is_some() && self.matched[file].load(Ordering::Relaxed) {
+            if let Ok(digest) = file_hash(&self.files[file].path, self.cancel) {
+                let _ = self.digests[file].set(digest);
+            }
+        }
     }
 }
 
@@ -83,8 +100,19 @@ fn at_line(offset: u64, line: u64) -> Position {
 pub(super) fn search(job: &Job, files: &[LargeFile], allowance: Allowance, cancel: &AtomicBool) -> Vec<Option<SearchedFile>> {
     let places: Vec<_> = files.iter().map(|file| (file.path.clone(), file.size)).collect();
     let threads = job.settings.threads.unwrap_or_else(linework_search::crew::working_threads);
-    let search = LargeSearch { job, files, allowance, cancel, hits: AtomicUsize::new(0), memory: AtomicUsize::new(0) };
+    let search = LargeSearch {
+        job,
+        files,
+        allowance,
+        cancel,
+        hits: AtomicUsize::new(0),
+        memory: AtomicUsize::new(0),
+        matched: files.iter().map(|_| AtomicBool::new(false)).collect(),
+        digests: files.iter().map(|_| OnceLock::new()).collect(),
+    };
     let searched = pieces::search(&places, threads, cancel, &search);
-    let given = |file: pieces::Searched<_, _>| Some(SearchedFile { stamp: file.begun?.into(), after: file.done.map(Stamp::from), pieces: file.found });
-    searched.into_iter().map(|file| file.and_then(given)).collect()
+    let given = |file: pieces::Searched<_, _>, digest: OnceLock<_>| {
+        Some(SearchedFile { stamp: file.begun?.into(), after: file.done.map(Stamp::from), digest: digest.into_inner(), pieces: file.found })
+    };
+    searched.into_iter().zip(search.digests).map(|(file, digest)| given(file?, digest)).collect()
 }

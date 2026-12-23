@@ -286,6 +286,24 @@ pub fn read_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<usize> {
     Ok(done)
 }
 
+/// The same file opened once more, also when its name belongs to another file
+/// by now. Windows makes threads that read through one handle wait for each other.
+#[cfg(windows)]
+pub fn reopened(file: &File) -> io::Result<File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{ReOpenFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE},
+    };
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0) };
+    if handle == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(unsafe { File::from_raw_handle(handle) }) }
+}
+
+#[cfg(not(windows))]
+pub fn reopened(file: &File) -> io::Result<File> {
+    file.try_clone()
+}
+
 /// A stream decoded as `encoding` says.
 fn decode<'a>(inner: Box<dyn Read + Send + 'a>, encoding: Encoding) -> Box<dyn Read + Send + 'a> {
     match encoding {

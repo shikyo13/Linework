@@ -10,11 +10,11 @@
 use crate::{
     account::{self, Step},
     crew::{self, Member},
-    input::read_at,
+    input::{read_at, reopened},
     turns::LARGE,
 };
 use std::{
-    fs::{File, Metadata},
+    fs::{self, File, Metadata},
     io,
     path::PathBuf,
     sync::{
@@ -87,6 +87,9 @@ pub trait Search: Sync {
 
     /// Searches a piece of the file with this number, knowing what lies before the piece and what it holds.
     fn found(&self, file: usize, lines: &Lines, before: Self::Held, held: Self::Held) -> (Option<Self::Found>, Next);
+
+    /// Called once all pieces of the file with this number have been searched, while other files still are.
+    fn finished(&self, _file: usize) {}
 }
 
 /// What the search of one file gave.
@@ -97,7 +100,7 @@ pub struct Searched<F, H> {
     pub held: H,
     /// The state of the file when its first piece was begun; None when none was.
     pub begun: Option<Metadata>,
-    /// Its state once its last piece had been read; None when not all were.
+    /// The state of the file its path named once its last piece had been searched; None when not all were.
     pub done: Option<Metadata>,
 }
 
@@ -202,8 +205,10 @@ struct Underway<'f, H> {
     /// The number of its first piece among those of all files.
     first: usize,
     pieces: usize,
-    /// How many of its pieces are still to be read.
-    unread: AtomicUsize,
+    /// How many of its pieces are still to be searched.
+    left: AtomicUsize,
+    /// The file as it was first opened, which every thread opens again to read the same one.
+    opened: Mutex<Option<File>>,
     begun: OnceLock<Metadata>,
     done: OnceLock<Metadata>,
     /// Closed once nothing more of the file is to be searched.
@@ -212,30 +217,41 @@ struct Underway<'f, H> {
 }
 
 impl<H: Copy + Default> Underway<'_, H> {
-    /// Its size when its first piece was begun, however much is added to it
-    /// later. The error is that it no longer has as many pieces as it was listed with.
-    fn size(&self, handle: &File) -> Result<u64, ()> {
-        let size = match self.begun.get() {
-            Some(begun) => begun.len(),
-            None => {
-                let now = handle.metadata().map_err(drop)?;
-                self.begun.get_or_init(|| now).len()
-            }
-        };
-        if size.div_ceil(PIECE) as usize == self.pieces { Ok(size) } else { Err(()) }
+    /// The file for one thread to read; None once nothing more of it is to be searched.
+    fn open(&self) -> io::Result<Option<File>> {
+        let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.begun.get().is_none() {
+            let file = File::open(self.path)?;
+            let _ = self.begun.set(file.metadata()?);
+            *opened = Some(file);
+        }
+        opened.as_ref().map(reopened).transpose()
+    }
+
+    /// Ends the search of the file.
+    fn close(&self) {
+        self.tally.close();
+        *self.opened.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// The bytes one piece covers. The last one goes to where the file ended
+    /// when it was opened, since it may have grown after it was listed. None
+    /// when it has become shorter by a piece or more.
+    fn covers(&self, piece: usize) -> Option<(u64, u64)> {
+        let size = self.begun.get()?.len();
+        let start = piece as u64 * PIECE;
+        let end = if piece + 1 == self.pieces { size } else { start + PIECE };
+        (size.div_ceil(PIECE) as usize >= self.pieces).then_some((start, end))
     }
 
     /// Searches one piece of this file, which has the number `number`. The error is that it cannot be searched in pieces.
     fn piece<S: Search<Held = H>>(&self, number: usize, piece: usize, search: &S, handle: &File, buffer: &mut Vec<u8>) -> Result<(Option<S::Found>, Next), ()> {
-        let size = self.size(handle)?;
-        let start = piece as u64 * PIECE;
+        let size = self.begun.get().ok_or(())?.len();
+        let (start, end) = self.covers(piece).ok_or(())?;
         let joined = |before, held| search.joined(before, held);
         let reading = account::begin();
-        let lines = lines_of(handle, size, start, (start + PIECE).min(size), buffer).map_err(drop)?;
+        let lines = lines_of(handle, size, start, end, buffer).map_err(drop)?;
         account::end(Step::FileRead, reading);
-        if self.unread.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _ = self.done.set(handle.metadata().map_err(drop)?);
-        }
         let Some(lines) = lines else {
             self.tally.add(piece, H::default(), joined);
             return Ok((None, Next::RestOfFile));
@@ -262,7 +278,7 @@ fn close(file: File) {
 
 /// Searches `files`, given with their sizes, on `threads` threads and returns
 /// what each gave, in their order: None for one that could not be read, has
-/// another size by now, or cannot be searched in pieces. Once `stop` is set no further piece is started.
+/// become shorter, or cannot be searched in pieces. Once `stop` is set no further piece is started.
 pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &AtomicBool, search: &S) -> Vec<Option<Searched<S::Found, S::Held>>> {
     let mut pieces = 0;
     let underway: Vec<Underway<S::Held>> = files
@@ -274,7 +290,8 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
                 path,
                 first: pieces - own,
                 pieces: own,
-                unread: AtomicUsize::new(own),
+                left: AtomicUsize::new(own),
+                opened: Mutex::new(None),
                 begun: OnceLock::new(),
                 done: OnceLock::new(),
                 tally: Tally::new(own),
@@ -307,9 +324,10 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
                             close(handle);
                         }
                         let opening = account::begin();
-                        let handle = File::open(file.path);
+                        let handle = file.open();
                         account::end(Step::FileOpen, opening);
-                        handle.map_err(drop)?
+                        let Some(handle) = handle.map_err(drop)? else { return Ok((None, Next::OtherFiles)) };
+                        handle
                     }
                 };
                 file.piece(number, piece - file.first, search, &open.insert((number, handle)).1, &mut buffer)
@@ -318,7 +336,13 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
                 Ok((given, then)) => {
                     found.extend(given.map(|given| (piece, number, given)));
                     if then != Next::RestOfFile {
-                        file.tally.close();
+                        file.close();
+                    } else if file.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        file.close();
+                        if let Ok(now) = fs::metadata(file.path) {
+                            let _ = file.done.set(now);
+                        }
+                        search.finished(number);
                     }
                     if then == Next::Nothing {
                         ended.store(true, Ordering::Relaxed);
@@ -326,7 +350,7 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
                 }
                 Err(()) => {
                     file.failed.store(true, Ordering::Relaxed);
-                    file.tally.close();
+                    file.close();
                 }
             }
         }
@@ -355,4 +379,66 @@ pub fn search<S: Search>(files: &[(PathBuf, u64)], threads: usize, stop: &Atomic
         }
     }
     searched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gives back each piece's stretch and first letter. Before the second piece is begun, `between` is called.
+    struct Letters<F>(F);
+
+    impl<F: Fn() + Sync> Search for Letters<F> {
+        type Held = ();
+        type Found = (u64, u64, u8);
+        const FIRST_ALONE: bool = true;
+
+        fn held(&self, lines: &Lines) -> Option<()> {
+            if lines.start() == 0 {
+                self.0();
+            }
+            Some(())
+        }
+
+        fn joined(&self, _: (), _: ()) {}
+
+        fn found(&self, _: usize, lines: &Lines, _: (), _: ()) -> (Option<Self::Found>, Next) {
+            (Some((lines.start(), lines.end(), lines.own()[0])), Next::RestOfFile)
+        }
+    }
+
+    fn lines_of_letter(letter: u8, bytes: u64) -> Vec<u8> {
+        [&[letter; 99][..], b"\n"].concat().repeat(bytes as usize / 100)
+    }
+
+    fn pieces_of(file: &(PathBuf, u64), between: impl Fn() + Sync) -> Option<Searched<(u64, u64, u8), ()>> {
+        search(std::slice::from_ref(file), 4, &AtomicBool::new(false), &Letters(between)).remove(0)
+    }
+
+    #[test]
+    fn a_file_is_read_to_its_end_as_it_was_when_it_was_opened() {
+        let folder = std::env::temp_dir().join(format!("linework-pieces-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (log, newer) = (folder.join("log"), folder.join("newer"));
+        let text = lines_of_letter(b'a', 5 * PIECE);
+        fs::write(&log, &text).unwrap();
+        fs::write(&newer, lines_of_letter(b'b', 6 * PIECE)).unwrap();
+
+        // Listed before the last pieces were added.
+        let old_size = 2 * PIECE + 7;
+        let found = pieces_of(&(log.clone(), old_size), || {}).unwrap().found;
+        assert_eq!((found.len(), found[0].0, found[2].1), (3, 0, text.len() as u64));
+        assert!(found.windows(2).all(|two| two[0].1 == two[1].0));
+
+        // Listed before it was cut short.
+        assert!(pieces_of(&(log.clone(), 6 * PIECE), || {}).is_none());
+
+        // Another file takes its name after the first piece was read.
+        let file = (log.clone(), text.len() as u64);
+        let replaced = pieces_of(&file, || fs::rename(&newer, &log).unwrap()).unwrap();
+        assert!(replaced.found.len() == 5 && replaced.found.iter().all(|piece| piece.2 == b'a'));
+        assert_eq!(replaced.found[4].1, text.len() as u64);
+        assert_ne!(replaced.begun.unwrap().len(), replaced.done.unwrap().len());
+        fs::remove_dir_all(&folder).unwrap();
+    }
 }

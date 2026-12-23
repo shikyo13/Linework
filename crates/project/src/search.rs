@@ -543,9 +543,9 @@ fn search_file(
     let mut out = FileResult { path: path.clone(), ..FileResult::default() };
     let result = (|| -> Result<(), String> {
         let state = || fs::metadata(&path).map(Stamp::from).map_err(|e| e.to_string());
-        let (stamp, mut after, pieces) = match searched {
-            Some(searched) => (searched.stamp, searched.after, searched.pieces),
-            None => (state()?, None, Vec::new()),
+        let (stamp, mut after, digest, pieces) = match searched {
+            Some(searched) => (searched.stamp, searched.after, searched.digest, searched.pieces),
+            None => (state()?, None, None, Vec::new()),
         };
         let mut file = FileScan::new(job, &path, allowance, cancel);
         file.add_pieces(pieces);
@@ -590,7 +590,10 @@ fn search_file(
             } else {
                 // Hash only files with replacement candidates. The writer
                 // verifies this hash while copying the original bytes.
-                let digest = if job.req.replacement.is_some() { Some(file_hash(&path, cancel)?) } else { None };
+                let digest = match digest {
+                    None if job.req.replacement.is_some() => Some(file_hash(&path, cancel)?),
+                    known => known,
+                };
                 Source::Disk(stamp, digest)
             });
             out.hits = std::mem::take(&mut file.hits);
@@ -637,6 +640,8 @@ struct PieceFound {
     memory: usize,
     /// How much it might find, when that ended the search of the piece.
     filled: Option<Allowance>,
+    /// The search was cancelled by then, so the piece may not have been searched to its end.
+    cancelled: bool,
 }
 
 /// One file being searched: what it found so far and where it has counted to.
@@ -738,7 +743,7 @@ impl<'j> FileScan<'j> {
     }
 
     /// Takes in what the pieces of the file gave, in their order, up to one
-    /// that was left out or holds more than may be added.
+    /// that was left out, was cancelled or holds more than may be added.
     fn add_pieces(&mut self, pieces: Vec<PieceFound>) {
         for mut piece in pieces {
             // A piece that filled what may be found is the end of the search only when nothing was found before it.
@@ -759,8 +764,8 @@ impl<'j> FileScan<'j> {
             self.matched_lines += piece.matched_lines;
             self.memory += piece.memory;
             self.position = piece.end;
-            if full {
-                self.truncated = true;
+            self.truncated = full;
+            if full || piece.cancelled {
                 break;
             }
         }
