@@ -13,6 +13,8 @@ pub mod settings;
 #[cfg(windows)]
 pub mod crew;
 #[cfg(windows)]
+pub mod pieces;
+#[cfg(windows)]
 mod read;
 #[cfg(windows)]
 pub mod walk;

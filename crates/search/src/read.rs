@@ -20,7 +20,7 @@ const HEAD: usize = 64 * 1024;
 /// The most asked for in one read, so that a search is stopped within a few milliseconds.
 const BLOCK: usize = 4 << 20;
 /// Files larger than this take turns: only so many of them are in memory at once.
-pub(crate) const LARGE: u64 = 16 << 20;
+pub const LARGE: u64 = 16 << 20;
 
 /// Whether bytes start with a UTF-16 byte-order mark (and not a UTF-32 one).
 fn utf16_mark(bytes: &[u8]) -> bool {

@@ -1,6 +1,7 @@
 //! Reading a large file in line-aligned pieces on several threads, and writing
 //! what each piece becomes in the file's order: the shared machinery of lw
 //! split, cut and sort.
+pub use linework_search::input::read_at;
 use std::{
     fs::File,
     io::{self, Write},
@@ -9,24 +10,6 @@ use std::{
         Condvar, Mutex,
     },
 };
-
-/// Reads `buf.len()` bytes at `at`, or fewer at the end of the file; returns how many.
-pub fn read_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<usize> {
-    let mut done = 0;
-    while done < buf.len() {
-        #[cfg(windows)]
-        let n = std::os::windows::fs::FileExt::seek_read(file, &mut buf[done..], at + done as u64);
-        #[cfg(unix)]
-        let n = std::os::unix::fs::FileExt::read_at(file, &mut buf[done..], at + done as u64);
-        match n {
-            Ok(0) => break,
-            Ok(n) => done += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(done)
-}
 
 /// Where the line holding byte `at` ends: the offset just after the next
 /// `end` byte at or after `at`, or the file's length.

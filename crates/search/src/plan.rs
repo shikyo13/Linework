@@ -76,6 +76,15 @@ impl Plan {
         self.query.multiline() || !self.and.is_empty() || !self.not.is_empty() || !self.near.is_empty()
     }
 
+    /// Whether each line is searched on its own and shown whatever the others
+    /// hold, so that a file may be cut between any two lines. A pattern for
+    /// PCRE2 may look around past its line.
+    pub fn lines_stand_alone(&self) -> bool {
+        let searcher::Config { before, after, passthru, max_count, stop_on_nonmatch, .. } = self.config;
+        let look_at_others = before > 0 || after > 0 || passthru || max_count.is_some() || stop_on_nonmatch;
+        !look_at_others && !self.needs_whole_text() && !self.query.is_pcre() && self.query.line_end() == b'\n'
+    }
+
     /// `--and` and `--not` over a file's whole text.
     pub fn file_passes(&self, text: &[u8]) -> bool {
         self.and.iter().all(|q| q.within(text)) && !self.not.iter().any(|q| q.within(text))

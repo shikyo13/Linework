@@ -8,8 +8,8 @@
 //! editor's parallel engine when the options allow it, and through the
 //! streaming searcher otherwise; standard input, compressed files and
 //! preprocessor output always stream. A large text file of a folder is searched
-//! in pieces on several threads once the walk is done (`pieces`).
-mod pieces;
+//! in pieces on several threads once the walk is done.
+mod printed_pieces;
 
 use crate::{
     printer::{FileOut, Look},
@@ -18,12 +18,14 @@ use crate::{
 use linework_search::{
     crew, input,
     matcher::{self, Query},
+    pieces::{self, Next},
     plan::{NearLines, Plan},
     searcher,
     sweep::{self, FileRead, Order, Outcome},
     walk,
 };
 use linework_storage::{Document, LineEnds, SearchOptions};
+use printed_pieces::PrintedPieces;
 use std::{
     io::{self, Read, Write},
     path::Path,
@@ -610,16 +612,9 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Whether a file can be searched in pieces: when each line is judged on its own, and what is printed for
-    /// it depends on no other line. Searches with context, a limit or a look at the whole text take the file whole.
+    /// Whether the large text files of a folder can be searched in pieces.
     fn pieces_can(&self, detect: Detect) -> bool {
-        let s = self.s;
-        matches!(detect, Detect::Quit | Detect::None)
-            && !self.plan.needs_whole_text()
-            && !self.plan.query.is_pcre()
-            && s.context_lines() == (0, 0)
-            && s.max_count.is_none()
-            && !(s.scope || s.passthru || s.stop_on_nonmatch || s.matcher.null_data || s.unpack)
+        matches!(detect, Detect::Quit | Detect::None) && self.plan.lines_stand_alone() && !self.s.scope && !self.s.unpack
     }
 
     /// The large text files of a folder, searched in pieces, or whole with `visit` when a file's text is not its
@@ -627,29 +622,39 @@ impl Run<'_> {
     fn in_pieces(&self, root: &Path, prefix: &str, large: Vec<sweep::Large>, detect: Detect, whole: bool, visit: &sweep::Visit<'_>) -> io::Result<Vec<sweep::Gathered>> {
         let folder = std::path::absolute(root).ok();
         let (cut, mut uncut): (Vec<_>, Vec<_>) = large.into_iter().partition(|file| self.input.plain_for(&file.path) && !file.marked);
-        let files = cut
+        let places: Vec<_> = cut.iter().map(|file| (root.join(&file.path), file.size)).collect();
+        let outputs: Vec<_> = cut
             .iter()
             .map(|file| {
                 let absolute = folder.as_ref().map(|folder| folder.join(&file.path).to_string_lossy().into_owned());
-                let out = FileOut::new(&self.look, &self.plan.query, &format!("{prefix}{}", file.path), absolute, Some(file.size));
-                pieces::LargeFile { path: root.join(&file.path), size: file.size, out }
+                FileOut::new(&self.look, &self.plan.query, &format!("{prefix}{}", file.path), absolute, Some(file.size))
             })
             .collect();
         // What a zero byte past the head means is decided as in `search_bytes`.
         let zero_drops = detect == Detect::Quit && matches!(self.s.mode, Mode::Count | Mode::CountMatches | Mode::WithoutMatch);
         let first_ends_all = self.s.quiet && !self.s.stats;
-        let after_match = match (zero_drops, first_ends_all) {
-            (true, _) => pieces::AfterMatch::RestOfFile,
-            (false, true) => pieces::AfterMatch::Nothing,
-            (false, false) => pieces::AfterMatch::OtherFiles,
+        let when_satisfied = match (zero_drops, first_ends_all) {
+            // A zero byte after the match would change the answer.
+            (true, _) => Next::RestOfFile,
+            (false, true) => Next::Nothing,
+            (false, false) => Next::OtherFiles,
         };
         let threads = self.s.threads.unwrap_or_else(crew::working_threads);
+        let printed = PrintedPieces { plan: &self.plan, zero_ends: detect == Detect::Quit, when_satisfied, files: &outputs };
+        let searched = pieces::search(&places, threads, &self.stop_all, &printed);
         let mut gathered = Vec::new();
-        for (file, (mut out, ended)) in cut.into_iter().zip(pieces::search(files, &self.plan, threads, detect == Detect::Quit, after_match, &self.stop_all)) {
-            let pieces::Ended::Searched { zero } = ended else {
+        for ((file, mut out), searched) in cut.into_iter().zip(outputs).zip(searched) {
+            let Some(searched) = searched else {
                 uncut.push(file);
                 continue;
             };
+            for piece in searched.found {
+                // A file searched whole ends at the first line when that is all that is asked for.
+                if !out.satisfied() {
+                    out.add_piece(piece);
+                }
+            }
+            let zero = searched.held.zero;
             let outcome = if zero_drops && zero.is_some() {
                 out.out.clear();
                 FileOutcome::default()

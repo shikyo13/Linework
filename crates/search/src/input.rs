@@ -5,6 +5,7 @@
 //! it is decompressed, never held whole.
 use crate::ignore::{Rules, Verdict};
 use std::{
+    fs::File,
     io::{self, Read},
     path::Path,
     process::{Child, Command, Stdio},
@@ -265,6 +266,24 @@ pub fn decode_bytes(bytes: &[u8], encoding: Encoding) -> std::borrow::Cow<'_, [u
 /// Whether a file with these first bytes starts with a byte-order mark, so that its text is not simply its bytes.
 pub fn has_mark(head: &[u8]) -> bool {
     encoding_rs::Encoding::for_bom(head).is_some()
+}
+
+/// Reads `buf.len()` bytes at `at`, or fewer at the end of the file; returns how many.
+pub fn read_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, &mut buf[done..], at + done as u64);
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, &mut buf[done..], at + done as u64);
+        match n {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
 }
 
 /// A stream decoded as `encoding` says.
