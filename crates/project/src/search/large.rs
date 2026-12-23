@@ -13,17 +13,6 @@ pub(super) struct LargeFile {
     size: u64,
 }
 
-/// What searching a file in pieces gave.
-pub(super) struct SearchedFile {
-    pub pieces: Vec<PieceFound>,
-    /// The state of the file before it was read.
-    pub stamp: Stamp,
-    /// The state of the file at its path right after all of it was searched; None when not all was.
-    pub after: Option<Stamp>,
-    /// For a replacement, the hash of a file with matches of which all was searched.
-    pub digest: Option<blake3::Hash>,
-}
-
 impl LargeFile {
     /// None for a file that is not UTF-8 text without a mark, or cannot be opened.
     pub fn at(path: &Path) -> Option<Self> {
