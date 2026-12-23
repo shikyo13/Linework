@@ -11,6 +11,10 @@
   const frame = $("sheet");
   const TAGS = new Set("a abbr address article aside b bdi bdo blockquote br caption cite code col colgroup dd del details dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i img input ins kbd label li main mark ol p pre q rp rt ruby s samp section small span strong style sub summary sup table tbody td tfoot th thead time tr u ul var wbr".split(" "));
   const ATTRS = new Set("alt class colspan dir height id lang open reversed rowspan scope start style title width".split(" "));
+  // What an HTML page may show besides. Without scripts and forms its controls lead nowhere.
+  const PAGE_TAGS = new Set("address big button center dialog fieldset font form hgroup legend menu meter nobr optgroup option output progress search select strike textarea tt".split(" "));
+  const PAGE_ATTRS = new Set("align bgcolor border cellpadding cellspacing checked color cols disabled face for hidden high label low max min multiple name nowrap optimum placeholder readonly role rows selected size step tabindex type valign value".split(" "));
+  const PAGE_INPUTS = new Set("button checkbox color date datetime-local email month number password radio range reset search submit tel text time url week".split(" "));
   const DROP = new Set("script noscript iframe frame frameset object embed base meta link title audio video canvas template math".split(" "));
   const BLOCKS = "p,li,td,th,h1,h2,h3,h4,h5,h6,pre,blockquote,dd,dt,div,figcaption,summary,caption,section,details,figure,tr";
   // Cue timing in milliseconds: the box opens, holds while typing continues,
@@ -27,7 +31,7 @@
   const DENSE = /[฀-໿က-႟ក-៿぀-ヿ㐀-䶿一-鿿豈-﫿ｦ-ﾟ]/;
   const calmSystem = matchMedia("(prefers-reduced-motion: reduce)");
   const S = {
-    doc: null, ui: null, view: "", rev: -1, mapped: false, live: false,
+    doc: null, ui: null, root: null, own: false, view: "", rev: -1, mapped: false, live: false,
     edit: null, played: 0, span: null,
     opts: {
       style: "pill", letters: false, margin: false, dim: 23, calm: false, click: true,
@@ -37,12 +41,26 @@
     // Traces being painted, the selection and caret the host last reported,
     // and the caret position the page last scrolled to.
     slots: [], want: null, followed: -1, peeks: 0,
+    // The line at the top of the view while the width changes.
+    held: null,
   };
   const post = message => {
     const host = window.chrome && window.chrome.webview;
     if (S.live && host) host.postMessage(message);
   };
-  const article = () => (S.doc ? S.doc.querySelector("article") : null);
+  const article = () => S.root;
+
+  /** The node at a point of the frame's view, and the place in it. */
+  function caretAt(d, x, y) {
+    if (d.caretPositionFromPoint) {
+      const c = d.caretPositionFromPoint(x, y);
+      if (c) return [c.offsetNode, c.offset];
+    } else if (d.caretRangeFromPoint) {
+      const r = d.caretRangeFromPoint(x, y);
+      if (r) return [r.startContainer, r.startOffset];
+    }
+    return [null, 0];
+  }
 
   // ---- text positions: source bytes are UTF-8, the page counts UTF-16 units ----
   const u8 = c => (c < 0x80 ? 1 : c < 0x800 ? 2 : 3);
@@ -87,10 +105,18 @@
       }
       return out;
     }
-    // A template is inert during parsing. Only explicit reading elements
-    // and attributes are recreated in the sandbox. Source code never runs.
-    const template = d.createElement("template");
-    template.innerHTML = p.content;
+    // Parsed text is inert. Only explicit reading elements and attributes
+    // are recreated in the sandbox. Source code never runs.
+    const own = p.kind === "HTML";
+    let nodes;
+    if (own) {
+      out.page = new DOMParser().parseFromString(p.content, "text/html");
+      nodes = [...out.page.head.childNodes, ...out.page.body.childNodes];
+    } else {
+      const template = d.createElement("template");
+      template.innerHTML = p.content;
+      nodes = [...template.content.childNodes];
+    }
     // Source positions are accepted only with this render's own nonce, so
     // markup written in the document cannot claim a position.
     const marker = p.mapped && p.nonce ? "lw" + p.nonce + ":" : null;
@@ -101,7 +127,7 @@
       parent.append(node);
       if (parent === out) { node.__b = base; top = base; }
     };
-    const todo = [...template.content.childNodes].reverse().map(n => [n, out]);
+    const todo = nodes.reverse().map(n => [n, out]);
     while (todo.length && remaining-- > 0) {
       const [n, parent] = todo.pop();
       if (n.nodeType === Node.TEXT_NODE) {
@@ -138,16 +164,21 @@
         target.setAttribute("data-l", l);
         if (n.hasAttribute("data-x")) target.setAttribute("data-x", "");
         remaining++;
-      } else if (TAGS.has(tag)) {
-        if (tag === "input" && (n.getAttribute("type") || "").toLowerCase() !== "checkbox") continue;
+      } else if (TAGS.has(tag) || own && PAGE_TAGS.has(tag)) {
+        const type = tag === "input" ? (n.getAttribute("type") || "text").toLowerCase() : "";
+        if (type && type !== "checkbox" && !(own && PAGE_INPUTS.has(type))) continue;
         target = d.createElement(tag);
-        for (const a of n.attributes) if (ATTRS.has(a.name)) target.setAttribute(a.name, a.value);
+        for (const a of n.attributes) if (shown(a.name, own)) target.setAttribute(a.name, a.value);
         // A link inside the page. The frame's own address makes it a jump
         // within this document instead of a navigation to the shell.
         const href = tag === "a" ? n.getAttribute("href") || "" : "";
         if (href.startsWith("#")) target.setAttribute("href", "about:srcdoc" + href);
         // Any other destination is kept as inert text, to show on hover.
-        else if (href) target.setAttribute("data-href", href.slice(0, 2048));
+        else if (href) {
+          target.setAttribute("data-href", href.slice(0, 2048));
+          // Browsers give only an element with an address the look of a link.
+          if (own) target.setAttribute("href", "about:srcdoc#");
+        }
         if (tag === "img") {
           const src = (n.getAttribute("src") || "").trim();
           if (/^data:image\/(png|jpeg|gif|webp|avif|bmp|svg\+xml)[;,]/i.test(src)) target.src = src;
@@ -158,7 +189,7 @@
             }
           }
         }
-        if (tag === "input") {
+        if (tag === "input" && !own) {
           target.type = "checkbox"; target.defaultChecked = n.hasAttribute("checked"); target.disabled = true;
           // A task box that knows where its `[ ]` is can be ticked from here.
           const at = Number(n.getAttribute("data-o"));
@@ -173,6 +204,33 @@
     }
     out.limited = todo.length > 0;
     return out;
+  }
+
+  /** Whether the page shows an attribute that its text has. */
+  const shown = (name, own) => ATTRS.has(name)
+    || own && (PAGE_ATTRS.has(name) || /^(aria|data)-/.test(name) && !/^data-(href|lw|[olx])$/.test(name));
+  /** Give an element of the frame the attributes that the page wrote on it, or none. */
+  function dress(el, from) {
+    for (const a of [...el.attributes]) if (!from || !from.hasAttribute(a.name)) el.removeAttribute(a.name);
+    if (from) for (const a of from.attributes) if (shown(a.name, true)) el.setAttribute(a.name, a.value);
+  }
+  /**
+   * The element that holds the page's content. An HTML page stands in the body
+   * itself, as in a browser: its own rules apply to its own elements, and none
+   * of Linework's styles do. Everything else is read on Linework's sheet, the
+   * `article`.
+   */
+  function sheetFor(d, own) {
+    if (own !== S.own) {
+      S.own = own;
+      S.root = own ? d.body : d.createElement("article");
+      d.body.replaceChildren(...(own ? [] : [S.root, S.ui.cue, S.ui.ghosts]));
+      frame.classList.toggle("own", own);
+      dress(d.documentElement, null);
+      dress(d.body, null);
+    }
+    d.head.querySelector("style").disabled = own;
+    return S.root;
   }
 
   /** Where the first block from `el` on that comes again in `out`, just once, is on the page now. */
@@ -886,7 +944,7 @@
     if (P.el !== a || !a.isConnected) return;
     const href = a.getAttribute("href") || "";
     let parts;
-    if (href.startsWith("about:srcdoc#")) {
+    if (href.startsWith("about:srcdoc#") && !a.hasAttribute("data-href")) {
       const to = landing(S.doc, href.slice(13));
       if (to) {
         const after = to.nextElementSibling;
@@ -1046,14 +1104,7 @@
       while (n && n.parentNode !== root) n = n.parentNode;
       return n;
     };
-    let node = null, offset = 0;
-    if (d.caretPositionFromPoint) {
-      const c = d.caretPositionFromPoint(ev.clientX, ev.clientY);
-      if (c) { node = c.offsetNode; offset = c.offset; }
-    } else if (d.caretRangeFromPoint) {
-      const r = d.caretRangeFromPoint(ev.clientX, ev.clientY);
-      if (r) { node = r.startContainer; offset = r.startOffset; }
-    }
+    const [node, offset] = caretAt(d, ev.clientX, ev.clientY);
     const run = node && node.nodeType === Node.TEXT_NODE && el.contains(node) ? node.parentElement : null;
     if (run && run.hasAttribute("data-o") && !node.nextSibling && !node.previousSibling) {
       const block = top(run);
@@ -1092,6 +1143,7 @@
       // scrolls there; with Alt it leads to its own source instead.
       ev.preventDefault();
       const href = link.getAttribute("href") || "";
+      if (link.hasAttribute("data-href")) return;
       if (href.startsWith("about:srcdoc#") && !(ev.altKey && S.mapped)) {
         const to = landing(d, href.slice(13));
         if (to) to.scrollIntoView();
@@ -1151,6 +1203,7 @@
   function wire(d) {
     stop();
     S.doc = d;
+    S.root = d.querySelector("article"); S.own = false;
     const win = frame.contentWindow;
     const make = name => {
       const el = d.createElement("div");
@@ -1184,8 +1237,8 @@
     d.addEventListener("dblclick", onDouble);
     d.addEventListener("mousedown", onDown);
     d.addEventListener("keydown", onKey);
-    d.addEventListener("load", later, true);
-    win.addEventListener("scroll", later, {passive: true});
+    d.addEventListener("load", ev => { S.held = null; later(ev); }, true);
+    win.addEventListener("scroll", ev => { letGo(win); later(ev); }, {passive: true});
     win.addEventListener("resize", onResize);
   }
 
@@ -1291,19 +1344,25 @@
   function render(p) {
     const d = frame.contentDocument, win = frame.contentWindow;
     if (!d || !d.body || !win) return false;
-    const root = d.querySelector("article");
-    if (!root) return false;
+    if (S.doc !== d) {
+      if (!d.querySelector("article")) return false;
+      wire(d);
+    }
     S.live = !!p.live;
-    if (S.doc !== d) wire(d);
+    S.held = null;
     const light = !!p.light;
     document.documentElement.classList.toggle("light", light);
-    d.documentElement.classList.toggle("light", light);
     if (!d.head.firstElementChild || !d.head.firstElementChild.nextElementSibling) {
       d.head.append(d.importNode($("reading").content, true), slotRules(d));
     }
     // Settings first: the page is built with them.
     if (p.cue) adopt(p.cue);
     const out = build(d, p);
+    const root = sheetFor(d, !!out.page);
+    if (out.page) {
+      dress(d.documentElement, out.page.documentElement);
+      dress(d.body, out.page.body);
+    } else d.documentElement.classList.toggle("light", light);
     const notice = $("notice");
     const text = ((p.notice || "") + (out.limited ? " Preview limited to the first 20,000 nodes." : "")).trim();
     if (notice.textContent !== text) notice.textContent = text;
@@ -1346,12 +1405,57 @@
     return true;
   }
 
+  // ---- the reader's line: it stays where it is while the page changes its width ----
+  /** Where the held text or picture is now. */
+  function heldTop(line) {
+    if (line.range) {
+      const r = line.range.getClientRects()[0];
+      if (r) return r.top;
+    }
+    const r = line.el.getBoundingClientRect();
+    return r.top + r.height * line.part;
+  }
+  /**
+   * What stands at the top of the view. It is chosen once and kept until the
+   * reader scrolls, so a drag back and forth ends where it began.
+   */
+  function held() {
+    const d = S.doc, win = frame.contentWindow;
+    if (!d || !win || win.scrollY <= 0) return null;
+    if (S.held && S.held.el.isConnected) return S.held;
+    const [node, offset] = caretAt(d, win.innerWidth / 2, 2);
+    if (!node) return null;
+    const text = node.nodeType === Node.TEXT_NODE, child = node.childNodes[offset];
+    const el = text ? node.parentElement : child && child.nodeType === Node.ELEMENT_NODE ? child : node;
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return null;
+    const box = el.getBoundingClientRect();
+    const line = {el, range: null, part: box.top < 0 && box.height ? Math.min(1, -box.top / box.height) : 0, at: 0, y: 0};
+    if (text && node.length) {
+      line.range = d.createRange();
+      line.range.setStart(node, Math.min(offset, node.length - 1));
+      line.range.setEnd(node, line.range.startOffset + 1);
+    }
+    line.at = heldTop(line);
+    return S.held = line;
+  }
+  function hold(line) {
+    const win = frame.contentWindow, by = heldTop(line) - line.at;
+    if (Math.abs(by) > 0.5) win.scrollTo({left: win.scrollX, top: win.scrollY + by, behavior: "instant"});
+    line.y = win.scrollY;
+  }
+  /** The reader has scrolled, unless the page stands where `hold` put it. */
+  function letGo(win) {
+    if (S.held && Math.abs(win.scrollY - S.held.y) > 1) S.held = null;
+  }
+
   // ---- the part of the page that is in view ----
   let covered = 0;
   /** The text and the divider cover this many of the screen's pixels at the left. The page begins after them. */
   function cover(pixels) {
     covered = pixels;
+    const line = held();
     document.body.style.marginLeft = covered / devicePixelRatio + "px";
+    if (line) hold(line);
   }
   // Zoom or another screen changes how many of the screen's pixels one of the page's stands for.
   (function watch() {
