@@ -16,6 +16,8 @@ Code, notes and multi-gigabyte logs in one window, with a live Markdown preview 
 
 </div>
 
+**Source versions.** The [command reference](docs/lw.md) covers this checkout. The [engineering guide](docs/engineering/index.md) and [architecture diagrams](docs/engineering/Architecture.drawio) cover the newer revision `b02c6645`. Both builds report version 1.17.0.
+
 ## Why Linework
 
 - **Opens huge files instantly.** The end of a 3.2 GB log is on screen in under a second, using about 64 MiB of memory. Search, replace, multi-cursor editing, undo and save work across the whole file.
