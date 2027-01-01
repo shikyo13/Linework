@@ -9,6 +9,7 @@ use std::{
 
 #[path = "preview_web.rs"]
 mod web;
+pub(crate) use web::{cover_live, raise};
 
 const WINDOW: usize = 128 * 1024;
 /// Text runs on one page that carry a source position. A page with more runs
@@ -647,7 +648,7 @@ impl Pane {
     ) -> i32 {
         if open && !self.visible { self.needs_update = true; }
         self.visible = open;
-        PREFERRED.set(None);
+        BESIDE.set(None);
         if !open {
             if let Some(view) = &self.web {
                 view.hide(layout);
@@ -663,16 +664,35 @@ impl Pane {
         let Some(view) = &self.web else {
             return 0;
         };
-        PREFERRED.set(Some(preferred_width));
         let width = width_beside(dpi(parent), right - left, preferred_width);
-        view.place(layout, parent, rect(right - width, top, width, bottom - top));
+        let page = view.place(layout, parent, rect(right - width, top, width, bottom - top));
+        BESIDE.set(Some(Beside {
+            preferred: preferred_width,
+            divider: right - width,
+            strip: size(parent, crate::frame::DIVIDER),
+            page,
+        }));
         width
     }
 }
-thread_local! { static PREFERRED: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) }; }
-/// The width asked for while the preview is shown, or 0 for the automatic one.
-pub(crate) fn preferred_width() -> Option<i32> {
-    PREFERRED.get()
+/// Where the preview is, for whoever moves an edge beside it. In pixels of the main window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Beside {
+    /// The width asked for, or 0 for the automatic one. In logical pixels.
+    pub preferred: i32,
+    /// The left edge of the divider, and how wide it is.
+    pub divider: i32,
+    pub strip: i32,
+    /// The left edge of the page, which reaches below the divider and the text.
+    pub page: i32,
+}
+thread_local! { static BESIDE: std::cell::Cell<Option<Beside>> = const { std::cell::Cell::new(None) }; }
+pub(crate) fn beside() -> Option<Beside> {
+    BESIDE.get()
+}
+/// The width to ask for so that the divider begins at `x` in a window this wide.
+pub(crate) fn width_from(dpi: i32, window: i32, x: i32) -> i32 {
+    (((window - x) * 96 + dpi / 2) / dpi).max(1)
 }
 /// How wide the preview and its strip are where text and preview share `space` pixels.
 pub(crate) fn width_beside(dpi: i32, space: i32, preferred: i32) -> i32 {

@@ -1,5 +1,5 @@
 //! The compositor uses the same chrome and row drawing as the native window.
-//! Only visible Explorer rows are needed while the divider has capture.
+//! Only visible Explorer rows are needed while the edge has capture.
 use super::*;
 use windows_sys::Win32::UI::Controls::*;
 
@@ -150,6 +150,9 @@ impl Art {
         shell.side(side, false);
         shell.tabs(side);
         s.fill(side, HEAD + TABS, w - side + 2, 9, p.bg);
+        if let Some((caption, measured)) = &self.frame.zeros {
+            shell.zeros(side, caption, *measured);
+        }
         let [x, y, right_pad, bottom] = self.list;
         if !self.rows.is_empty() {
             let clip = s.r(x, y, side - x - right_pad, bottom - y);

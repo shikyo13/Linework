@@ -1277,7 +1277,9 @@ impl App {
     }
     pub fn dispatch_pending(&mut self) {
         let mut groups = Vec::new();
+        let mut any = false;
         while let Some(event) = events::pop() {
+            any = true;
             if let Event::Edit(_, binding, ..) = &event {
                 if !groups.contains(&binding.id) {
                     if let Some(i) = self.idx(binding.id) {
@@ -1300,6 +1302,7 @@ impl App {
             self.finish_paste();
             if self.refresh_after_input { self.refresh(); }
             if self.document_preview.take_update() { self.update_preview(); }
+            if any { crate::edge_drag::update_pictures(); }
         }
     }
     pub fn drain_edits(&mut self) {

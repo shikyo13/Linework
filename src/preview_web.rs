@@ -7,6 +7,7 @@ use std::{
     io::Read,
     path::{Component, Path, PathBuf},
     rc::Rc,
+    sync::atomic::{AtomicI32, AtomicPtr, Ordering},
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
@@ -19,6 +20,7 @@ use windows::{
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 const SHELL: &str = include_str!("../assets/preview.html");
+const ID: i32 = 760;
 /// The page engine. It installs `window.__lw` once per loaded page; every
 /// later update is one short call into it.
 const ENGINE: &str = include_str!("../assets/preview-render.js");
@@ -52,6 +54,9 @@ struct State {
     cover: i32,
     told: Option<i32>,
     telling: bool,
+    /// The page lies above the texts, below their pictures. See `raise`.
+    raised: bool,
+    live: Option<ICoreWebView2SharedBuffer>,
     controller: Option<ICoreWebView2Controller>,
     ready: bool,
     /// The loaded page has its engine. False again after every navigation.
@@ -94,7 +99,7 @@ impl View {
         let divider = crate::divider::create(parent)?;
         let h = child(
             parent,
-            760,
+            ID,
             "LineworkDocumentPreview",
             "Document preview",
             // It paints its ground below the page too, for whatever comes to light there.
@@ -103,11 +108,16 @@ impl View {
         if h == 0 {
             return None;
         }
+        // Always above the texts. Its region keeps it beside them, and the browser
+        // would show nothing for a moment when its window changes places with others.
+        unsafe { SetWindowPos(hwnd(h), HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
         let state = Rc::new(RefCell::new(State {
             h,
             cover: 0,
             told: None,
             telling: false,
+            raised: false,
+            live: None,
             controller: None,
             ready: false,
             installed: false,
@@ -141,27 +151,34 @@ impl View {
         layout.set(self.h, None);
     }
     /// Put the divider and, right of it, the visible part of the page into `room`.
-    pub fn place(&self, layout: &mut WindowLayout, parent: H, room: RECT) {
+    /// Returns where the page itself begins.
+    pub fn place(&self, layout: &mut WindowLayout, parent: H, room: RECT) -> i32 {
         let strip = size(parent, crate::frame::DIVIDER);
         let height = room.bottom - room.top;
         layout.set(self.divider, Some(rect(room.left, room.top, strip, height)));
         let width = screen_width(parent).max(room.right);
-        layout.set(self.h, Some(rect(room.right - width, room.top, width, height)));
+        let page = room.right - width;
+        layout.set(self.h, Some(rect(page, room.top, width, height)));
         let cover = width - (room.right - room.left - strip);
-        let before = std::mem::replace(&mut self.state.borrow_mut().cover, cover);
+        let (before, raised, live) = {
+            let mut s = self.state.borrow_mut();
+            (std::mem::replace(&mut s.cover, cover), s.raised, s.live.is_some())
+        };
         if before == cover {
-            return;
+            return page;
         }
-        unsafe {
-            // The covered part shows and takes nothing. Windows frees the region.
-            let far = i16::MAX as i32;
-            SetWindowRgn(hwnd(self.h), CreateRectRgn(cover, 0, far, far), 1);
+        if !raised {
+            show_from(self.h, cover);
+            if cover > before && crate::events::divider_dragging() {
+                // The page itself is hidden one picture later than its window. Moved now, the divider would be below it.
+                crate::divider::wait_for_picture();
+            }
         }
-        if cover > before && crate::events::divider_dragging() {
-            // The page itself is hidden one picture later than its window. Moved now, the divider would be below it.
-            crate::divider::wait_for_picture();
+        // While it lies above the texts, it reads where they end by itself.
+        if !(raised && live) {
+            tell_cover(&self.state);
         }
-        tell_cover(&self.state);
+        page
     }
     pub fn switch_document(&self, id: u64, path: &Option<PathBuf>) {
         let mut s = self.state.borrow_mut();
@@ -239,22 +256,8 @@ impl View {
     }
     /// Call one engine function, for example `rest()`. A call made before the
     /// page is ready is dropped: the next render carries the current state.
-    pub fn run(&self, call: &str) -> bool {
-        let s = self.state.borrow();
-        if !s.ready || !s.installed || s.h == 0 {
-            return false;
-        }
-        let Some(c) = s.controller.clone() else {
-            return false;
-        };
-        drop(s);
-        let script = wide(&format!("window.__lw&&window.__lw.{call}"));
-        let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-        unsafe {
-            c.CoreWebView2()
-                .and_then(|v| v.ExecuteScript(PCWSTR(script.as_ptr()), &done))
-                .is_ok()
-        }
+    pub fn run(&self, function: &str) -> bool {
+        call(&self.state, function)
     }
     /// Give the page the keyboard.
     pub fn focus(&self) -> bool {
@@ -499,6 +502,91 @@ fn background(c: &ICoreWebView2Controller, light: bool) {
         }
     }
 }
+/// The part of the page left of `x` shows and takes nothing.
+fn show_from(h: H, x: i32) {
+    let far = i16::MAX as i32;
+    // Windows frees the region.
+    unsafe { SetWindowRgn(hwnd(h), CreateRectRgn(x, 0, far, far), 1) };
+}
+/// What the page reads at every refresh while it is raised, in memory shared with it.
+#[repr(C)]
+struct Live {
+    cover: AtomicI32,
+    riding: AtomicI32,
+}
+static LIVE: AtomicPtr<Live> = AtomicPtr::new(std::ptr::null_mut());
+fn live() -> Option<&'static Live> {
+    // Once there, the memory stays until the program ends.
+    unsafe { LIVE.load(Ordering::Acquire).as_ref() }
+}
+fn share_memory(env: &ICoreWebView2Environment) -> WinResult<ICoreWebView2SharedBuffer> {
+    unsafe {
+        let buffer = env.cast::<ICoreWebView2Environment12>()?.CreateSharedBuffer(std::mem::size_of::<Live>() as u64)?;
+        let mut memory = std::ptr::null_mut();
+        buffer.Buffer(&mut memory)?;
+        std::mem::forget(buffer.clone());
+        LIVE.store(memory.cast(), Ordering::Release);
+        Ok(buffer)
+    }
+}
+/// Tell a raised page how much of it is covered now. From any thread.
+pub(crate) fn cover_live(cover: i32) {
+    if let Some(live) = live() {
+        live.cover.store(cover, Ordering::Release);
+    }
+}
+/// While pictures stand in for the texts, let the page cover the texts' windows
+/// from `from` on, in pixels of the main window. An edge of a picture that
+/// moves then uncovers the page at once. `None` puts it back beside them.
+pub(crate) fn raise(host: H, from: Option<i32>) {
+    unsafe {
+        let h = GetDlgItem(hwnd(host), ID);
+        let shared = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Shared;
+        if h.is_null() || shared.is_null() {
+            return;
+        }
+        let shared = (*shared).clone();
+        let raised = from.is_some();
+        let (before, cover) = {
+            let mut s = shared.borrow_mut();
+            (std::mem::replace(&mut s.raised, raised), s.cover)
+        };
+        if !before && !raised {
+            return;
+        }
+        if let Some(live) = live() {
+            live.cover.store(cover, Ordering::Release);
+            live.riding.store(raised as i32, Ordering::Release);
+        }
+        let mut at = POINT { x: 0, y: 0 };
+        MapWindowPoints(h, hwnd(host), &mut at, 1);
+        show_from(h as H, from.map_or(cover, |x| x - at.x));
+        if raised {
+            call(&shared, "ride()");
+        } else {
+            shared.borrow_mut().told = None;
+            tell_cover(&shared);
+        }
+    }
+}
+/// Call a function of the page's engine, if that is there.
+fn call(shared: &Shared, call: &str) -> bool {
+    let s = shared.borrow();
+    if !s.ready || !s.installed || s.h == 0 {
+        return false;
+    }
+    let Some(c) = s.controller.clone() else {
+        return false;
+    };
+    drop(s);
+    let script = wide(&format!("window.__lw&&window.__lw.{call}"));
+    let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+    unsafe {
+        c.CoreWebView2()
+            .and_then(|v| v.ExecuteScript(PCWSTR(script.as_ptr()), &done))
+            .is_ok()
+    }
+}
 fn screen_width(h: H) -> i32 {
     unsafe {
         let mut info: MONITORINFO = std::mem::zeroed();
@@ -670,6 +758,7 @@ fn configure(
             &mut token,
         )?;
         let weak = Rc::downgrade(s);
+        let resources = env.clone();
         let env = env.clone();
         view.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
         view.add_WebResourceRequested(&WebResourceRequestedEventHandler::create(Box::new(move |_,a| {
@@ -720,7 +809,11 @@ fn configure(
             })),
             &mut token,
         )?;
-        s.borrow_mut().controller = Some(c);
+        {
+            let mut state = s.borrow_mut();
+            state.controller = Some(c);
+            state.live = share_memory(&resources).ok();
+        }
         view.Navigate(PCWSTR(wide(SHELL_URL).as_ptr()))
     }
 }
@@ -796,6 +889,17 @@ fn flush(shared: &Shared) {
             state.installed = true;
             if cover.is_some() {
                 state.told = cover;
+                // The page has just begun to listen for it.
+                if let (Some(live), Some(c)) = (&state.live, &state.controller) {
+                    let sent = unsafe {
+                        c.CoreWebView2().and_then(|v| v.cast::<ICoreWebView2_17>()).and_then(|v| {
+                            v.PostSharedBufferToScript(live, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, PCWSTR::null())
+                        })
+                    };
+                    if sent.is_err() {
+                        state.live = None;
+                    }
+                }
             }
         }
         if generation != state.generation {

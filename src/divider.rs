@@ -3,7 +3,7 @@
 use crate::{frame, win::*};
 use windows_sys::Win32::{Foundation::*, Graphics::{Dwm::DwmFlush, Gdi::*}, UI::WindowsAndMessaging::*};
 
-const ID: i32 = 761;
+pub(crate) const ID: i32 = 761;
 /// With a scroll bar in the middle of the strip, its handle reaches this far to the left. Texts leave it free.
 pub(crate) const HANDLE_REACH: i32 = 4;
 
@@ -63,6 +63,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 let dc = BeginPaint(h, &mut ps);
                 fill(dc, ps.rcPaint, colors(LIGHT.get()).panel);
                 EndPaint(h, &ps);
+                0
+            }
+            WM_PRINTCLIENT => {
+                let (width, height) = client(h as H);
+                fill(w as HDC, rect(0, 0, width, height), colors(LIGHT.get()).panel);
                 0
             }
             WM_ERASEBKGND => 1,

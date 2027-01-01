@@ -75,9 +75,13 @@ pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
 }
 thread_local! {static DRAG_SIDE:Cell<bool>=const{Cell::new(false)};}
 thread_local! {static DRAG_PREVIEW:Cell<Option<i32>>=const{Cell::new(None)};}
+thread_local! {
+    /// The divider was pressed, and its grip has yet to take the mouse.
+    static HANDING_OVER: Cell<bool> = const { Cell::new(false) };
+}
 thread_local! {static SIZING:Cell<bool>=const{Cell::new(false)};}
 pub(crate) fn divider_dragging() -> bool {
-    DRAG_SIDE.get() || DRAG_PREVIEW.get().is_some() || crate::sidebar_grip::captured()
+    DRAG_SIDE.get() || DRAG_PREVIEW.get().is_some() || crate::edge_drag::captured()
 }
 const APPLY_DIVIDER: u32 = WM_APP + 168;
 pub(crate) const WORK_READY: u32 = WM_APP + 181;
@@ -150,7 +154,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
             return result;
         }
         let host = h as H;
-        if crate::sidebar_grip::host_message(host, m, w, l) {
+        if crate::edge_drag::host_message(host, m, w, l) {
             return 0;
         }
         if let Some(result) = crate::chrome::message(h, m, w, l) {
@@ -185,7 +189,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
             }
             WM_DESTROY => {
                 crate::glide::shutdown();
-                crate::sidebar_grip::shutdown();
+                crate::edge_drag::shutdown();
                 frame::controls::release();
                 crate::launch::unregister_window(h);
                 PostQuitMessage(0);
@@ -230,11 +234,30 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
                     DRAG_SIDE.set(true);
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);
                 } else if let Some(offset) = crate::divider::offset(host, x, y) {
-                    DRAG_PREVIEW.set(Some(offset));
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);
+                    if crate::edge_drag::take_divider(offset) {
+                        HANDING_OVER.set(true);
+                    } else {
+                        DRAG_PREVIEW.set(Some(offset));
+                    }
                 }
                 0
             }
+            // Also what was on its way here when the grip took the mouse.
+            WM_MOUSEMOVE if HANDING_OVER.get() || crate::edge_drag::captured() => {
+                crate::edge_drag::carry(l as i16 as i32);
+                0
+            }
+            WM_LBUTTONUP if HANDING_OVER.take() || crate::edge_drag::captured() => {
+                crate::edge_drag::drop_at(l as i16 as i32);
+                // The grip lets go by itself, at the place it was just told.
+                if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == h {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                }
+                0
+            }
+            // The grip has the mouse now.
+            WM_CAPTURECHANGED if HANDING_OVER.take() => 0,
             WM_MOUSEMOVE if DRAG_SIDE.get() || DRAG_PREVIEW.get().is_some() => {
                 let x = l as i16 as i32 + DRAG_PREVIEW.get().unwrap_or(0);
                 if PENDING_DIVIDER.replace(Some((DRAG_SIDE.get(), x))).is_none()
@@ -410,7 +433,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize
                     crate::glide::editor_updated(nt.nmhdr.hwnd_from, nt.updated);
                 }
                 if code == n::SCN_MODIFIED {
-                    if nt.modification_type & 7 != 0 {crate::sidebar_grip::editor_changed(nt.nmhdr.hwnd_from as H);}
+                    if nt.modification_type & 7 != 0 {crate::edge_drag::editor_changed(nt.nmhdr.hwnd_from as H);}
                     if nt.modification_type & 3 == 0 {
                         return 0;
                     }

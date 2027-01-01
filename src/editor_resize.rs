@@ -1,9 +1,9 @@
 //! Scintilla resizes its Direct2D target synchronously in WM_SIZE. During a
 //! divider drag, commit the actual HWND geometry immediately and defer that
 //! GPU resize until the editor is about to paint its new viewport.
-use crate::{events, win::*};
+use crate::{edge_drag, events, win::*};
 use linework_editor::sci::{SCI_STYLEGETBACK, STYLE_DEFAULT};
-use std::{cell::Cell, ptr::null_mut};
+use std::{cell::Cell, ptr::{null, null_mut}};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::*,
@@ -65,10 +65,15 @@ unsafe extern "system" fn proc(
         match m {
             WM_SIZE if events::divider_dragging() && APPLYING.get() != h as H => {
                 s.size.set(Some((w, l)));
-                if let Some(painted) = s.painted.get() {
+                if let Some(painted) = s.painted.get().filter(|_| !edge_drag::stands_for(h as H)) {
                     clear_uncovered(h as H, painted);
                 }
                 invalidate(h as H);
+                return 0;
+            }
+            // Its picture is what is seen, and that is drawn on its own.
+            WM_PAINT if edge_drag::stands_for(h as H) => {
+                ValidateRect(h, null());
                 return 0;
             }
             WM_PAINT | FLUSH => {
@@ -92,7 +97,6 @@ unsafe extern "system" fn proc(
         let result = DefSubclassProc(h, m, w, l);
         if m == WM_PAINT {
             s.painted.set(Some(place(h as H)));
-            crate::sidebar_grip::editor_painted(h as H);
             crate::scroll_bar::follow(h as H);
         }
         result
